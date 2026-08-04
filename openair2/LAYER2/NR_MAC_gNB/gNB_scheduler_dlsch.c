@@ -1052,6 +1052,23 @@ static void generate_dl_mac_pdu(gNB_MAC_INST *mac,
       T_INT(current_harq_pid),
       T_INT(harq->round),
       T_BUFFER(harq->transportBlock.buf, TBS));
+    {
+      const nr_dl_tx_event_t event = {
+          .rnti = rnti,
+          .frame = frame,
+          .slot = slot,
+          .harq_pid = current_harq_pid,
+          .round = harq->round,
+          .is_retx = true,
+          .tb_size = TBS,
+          .sdu_bytes = 0,
+          .padding_bytes = 0,
+          .rb_size = sched_pdsch->rbSize,
+          .mcs = sched_pdsch->mcs,
+      };
+      for (int oi = 0; oi < mac->n_dl_tx_observers; oi++)
+        mac->dl_tx_observers[oi](mac, &event);
+    }
     UE->mac_stats.dl.total_rbs_retx += sched_pdsch->rbSize;
     mac->mac_stats.dl.used_prb_aggregate += sched_pdsch->rbSize;
   } else { /* initial transmission */
@@ -1160,8 +1177,10 @@ static void generate_dl_mac_pdu(gNB_MAC_INST *mac,
 
     stop_meas(&mac->rlc_data_req);
 
+    uint32_t padding_bytes = 0;
     // Add padding header and zero rest out if there is space left
     if (bufEnd - buf > 0) {
+      padding_bytes = bufEnd - buf - 1;
       NR_MAC_SUBHEADER_FIXED *padding = (NR_MAC_SUBHEADER_FIXED *)buf;
       padding->R = 0;
       padding->LCID = DL_SCH_LCID_PADDING;
@@ -1205,6 +1224,23 @@ static void generate_dl_mac_pdu(gNB_MAC_INST *mac,
       T_INT(current_harq_pid),
       T_BUFFER(harq->transportBlock.buf, TBS));
     T(T_GNB_MAC_DL, T_INT(rnti), T_INT(frame), T_INT(slot), T_INT(sched_pdsch->mcs), T_INT(TBS));
+    {
+      const nr_dl_tx_event_t event = {
+          .rnti = rnti,
+          .frame = frame,
+          .slot = slot,
+          .harq_pid = current_harq_pid,
+          .round = harq->round,
+          .is_retx = false,
+          .tb_size = TBS,
+          .sdu_bytes = dlsch_total_bytes,
+          .padding_bytes = padding_bytes,
+          .rb_size = sched_pdsch->rbSize,
+          .mcs = sched_pdsch->mcs,
+      };
+      for (int oi = 0; oi < mac->n_dl_tx_observers; oi++)
+        mac->dl_tx_observers[oi](mac, &event);
+    }
   }
 }
 

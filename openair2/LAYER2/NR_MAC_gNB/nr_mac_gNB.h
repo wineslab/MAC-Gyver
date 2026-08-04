@@ -1125,6 +1125,37 @@ typedef void (*nr_ul_mcs_select_fn)(const gNB_MAC_INST *mac, nr_ul_candidate_t *
 /// Sets candidate->scheduled = true for each accepted UE; returns the count.
 typedef int (*nr_ul_rb_alloc_fn)(const nr_ul_sched_params_t *params, nr_ul_candidate_t *candidates, int n_candidates);
 
+/* ────────────────────────────────────────────────────────────────────────
+ * Scheduler observers (dApp taps)
+ *
+ * Passive taps on the scheduler pipeline: observers are notified of
+ * scheduler events but take no scheduling decision.  Unlike policy hooks
+ * (one active implementation each), any number of observers can be
+ * attached to an observer point: the YAML field is a list of registered
+ * names, and every attached observer is invoked in configured order.
+ * ──────────────────────────────────────────────────────────────────────── */
+
+/// Upper bound of attached observers per observer point.
+#define NR_SCHED_MAX_OBSERVERS 8
+
+/// Observation emitted once a scheduled DL transport block is constructed.
+typedef struct {
+  rnti_t rnti;
+  frame_t frame;
+  slot_t slot;
+  int8_t harq_pid;
+  uint8_t round;
+  bool is_retx;
+  uint32_t tb_size;
+  uint32_t sdu_bytes;
+  uint32_t padding_bytes;
+  uint16_t rb_size;
+  uint8_t mcs;
+} nr_dl_tx_event_t;
+
+/// Observer invoked for each completed DL transmission.
+typedef void (*nr_dl_tx_observer_fn)(struct gNB_MAC_INST_s *mac, const nr_dl_tx_event_t *event);
+
 typedef struct f1_config_t {
   f1ap_setup_req_t *setup_req;
   f1ap_setup_resp_t *setup_resp;
@@ -1248,6 +1279,10 @@ typedef struct gNB_MAC_INST_s {
   nr_ul_beam_select_fn ul_beam_select;
   nr_ul_mcs_select_fn ul_mcs_select;
   nr_ul_rb_alloc_fn ul_rb_alloc;
+
+  /// Attached scheduler observers (passive taps, invoked in configured order).
+  nr_dl_tx_observer_fn dl_tx_observers[NR_SCHED_MAX_OBSERVERS];
+  int n_dl_tx_observers;
 
   /// Optional state persistence for scheduling policies.
   void *sched_stateful_data;

@@ -4,17 +4,21 @@
  * Public API of the gNB scheduler-policy registries.  One typed registry per
  * dispatch point (function pointer on gNB_MAC_INST).
  *
- * The full set of dispatch points is the NR_SCHED_HOOKS_LIST macro below.
- * Add a row there to wire up a new dispatch point.  The same list is expanded
- * three ways: in this header (declarations), in nr_sched_registries.c
- * (storage), and in gnb_config.c (YAML lookup) — keeping them in sync.
+ * The full set of dispatch points is the NR_SCHED_HOOKS_LIST macro below
+ * (exactly one implementation active per hook) plus the
+ * NR_SCHED_OBSERVERS_LIST macro (passive taps; any number can be attached).
+ * Add a row to the right list to wire up a new dispatch point.  Each list is
+ * expanded three ways: in this header (declarations), in
+ * nr_sched_registries.c (storage), and in gnb_config.c (YAML lookup) —
+ * keeping them in sync.
  *
- * To add a new policy implementation of an existing dispatch point: drop a
+ * To add a new implementation of an existing dispatch point: drop a
  * source file with the function plus the one-liner
  *   SCHED_REGISTRY_ADD(<reg_name>, <policy_name>, <function>);
  * and add the file to the nr_dl_policies static lib in CMakeLists.txt.  The
  * registration runs before main() and the name becomes available to the
- * corresponding "<reg_name>_policy" YAML field under MACRLCs.
+ * corresponding YAML field under MACRLCs: "<reg_name>_policy" (one name)
+ * for hooks, "<reg_name>s" (a list of names) for observers.
  */
 
 #ifndef NR_SCHED_REGISTRIES_H
@@ -51,10 +55,27 @@
   PER_HOOK ( ul_ri_tpmi_select, nr_ul_ri_tpmi_select_fn,  ul_ri_tpmi_select, "default"           ) \
   PER_HOOK ( pre_processor_ul,  nr_pp_impl_ul,            pre_processor_ul,  "default"           )
 
-/* Expand the list to one SCHED_REGISTRY_DECLARE per row. */
+/* Master list of observer points.  Observers are passive taps on the
+ * scheduler pipeline: where a hook selects exactly one implementation, an
+ * observer point fans out to every attached observer, so the YAML field is
+ * a LIST of registered names ("<reg_name>s", empty/absent = none attached).
+ *
+ * Per-row fields: PER_OBS(reg_name, fn_type, member)
+ *   reg_name : the registry's name; also builds the plural YAML field name.
+ *   fn_type  : function-pointer typedef from nr_mac_gNB.h.
+ *   member   : array field on gNB_MAC_INST (count in n_<member>). */
+#define NR_SCHED_OBSERVERS_LIST(PER_OBS)                                                 \
+  /*      reg_name        fn_type               member (array) */                        \
+  PER_OBS ( dl_tx_observer, nr_dl_tx_observer_fn, dl_tx_observers )
+
+/* Expand both lists to one SCHED_REGISTRY_DECLARE per row. */
 #define NR_SCHED_HOOK_DECLARE(reg, fn_type, member, def_name) \
   SCHED_REGISTRY_DECLARE(reg, fn_type);
 NR_SCHED_HOOKS_LIST(NR_SCHED_HOOK_DECLARE)
 #undef NR_SCHED_HOOK_DECLARE
+#define NR_SCHED_OBSERVER_DECLARE(reg, fn_type, member) \
+  SCHED_REGISTRY_DECLARE(reg, fn_type);
+NR_SCHED_OBSERVERS_LIST(NR_SCHED_OBSERVER_DECLARE)
+#undef NR_SCHED_OBSERVER_DECLARE
 
 #endif /* NR_SCHED_REGISTRIES_H */

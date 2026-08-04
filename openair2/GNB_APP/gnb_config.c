@@ -1756,6 +1756,36 @@ void RCconfig_nr_macrlc(configmodule_interface_t *cfg)
       } while (0);
       NR_SCHED_HOOKS_LIST(NR_SCHED_HOOK_LOOKUP)
 #undef NR_SCHED_HOOK_LOOKUP
+
+/* Attach scheduler observers based on config: the "<reg>s" YAML field is a
+ * list of registered names, resolved in order into the mac's observer array. */
+#define NR_SCHED_OBSERVER_LOOKUP(reg, fn_type, member)                         \
+      do {                                                                     \
+        const paramdef_t *_p = gpd(params, np, #reg "s");                      \
+        AssertFatal(_p->numelt <= NR_SCHED_MAX_OBSERVERS,                      \
+                    "%ss: %d observers configured, maximum is %d\n",           \
+                    #reg, _p->numelt, NR_SCHED_MAX_OBSERVERS);                 \
+        RC.nrmac[j]->n_##member = 0;                                           \
+        for (int _i = 0; _i < _p->numelt; _i++) {                              \
+          const char *_name = _p->strlistptr[_i];                              \
+          fn_type _fn = reg##_lookup(_name);                                   \
+          if (!_fn) {                                                          \
+            const char *_names[32];                                            \
+            int _n = reg##_list(_names, 32);                                   \
+            char _buf[512]; size_t _off = 0;                                   \
+            for (int _k = 0; _k < _n && _off < sizeof(_buf) - 1; _k++)         \
+              _off += snprintf(_buf + _off, sizeof(_buf) - _off,               \
+                               "%s%s", _k ? ", " : "", _names[_k]);            \
+            AssertFatal(_fn != NULL,                                           \
+              "%s observer '%s' not registered (registered: %s)\n",            \
+              #reg, _name ? _name : "(null)", _buf);                           \
+          }                                                                    \
+          RC.nrmac[j]->member[RC.nrmac[j]->n_##member++] = _fn;                \
+          LOG_I(NR_MAC, "%s observer attached: %s\n", #reg, _name);            \
+        }                                                                      \
+      } while (0);
+      NR_SCHED_OBSERVERS_LIST(NR_SCHED_OBSERVER_LOOKUP)
+#undef NR_SCHED_OBSERVER_LOOKUP
       if (get_softmodem_params()->phy_test) {
         nr_pp_impl_dl _pp_dl = pre_processor_dl_lookup("phytest");
         nr_pp_impl_ul _pp_ul = pre_processor_ul_lookup("phytest");

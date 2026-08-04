@@ -71,6 +71,7 @@
 #define MACRLC_UL_TDA_SELECT_POLICY          "ul_tda_select_policy"
 #define MACRLC_UL_RI_TPMI_SELECT_POLICY      "ul_ri_tpmi_select_policy"
 #define MACRLC_PRE_PROCESSOR_UL_POLICY       "pre_processor_ul_policy"
+#define MACRLC_DL_TX_OBSERVERS               "dl_tx_observers"
 
 #define HLP_MACRLC_UL_PRBBLACK "SNR threshold to decide whether a PRB will be blacklisted or not"
 #define HLP_MACRLC_DL_BLER_UP "Upper threshold of BLER to decrease DL MCS"
@@ -93,6 +94,7 @@
 #define HLP_MACRLC_PUCCH_RSSI_THRESHOLD "Limits PUCCH TPC commands based on RSSI to prevent ADC railing. Value range [-1280, 0], unit 0.1 dBm/dBFS"
 #define HLP_MACRLC_STATS_MAX_UE "Maximum number of UEs before disabling periodical output (0 to disable)"
 #define HLP_SCHED_POLICY "Name of scheduler policy (registered via SCHED_REGISTRY_ADD; unknown names fall back to the registered default and log the registered set)"
+#define HLP_SCHED_OBSERVERS "List of scheduler observer names to attach (registered via SCHED_REGISTRY_ADD; empty/absent = none attached)"
 #define HLP_MACRLC_SPATIAL_STREAM_INDEX "Array of RU antenna ports / eAxCIDs to be used by L1. This may only be applicable for MU-MIMO. Value range [0, 15]"
 
 /*-------------------------------------------------------------------------------------------------------------------------------------------------------*/
@@ -155,6 +157,7 @@
   {MACRLC_UL_TDA_SELECT_POLICY,        HLP_SCHED_POLICY, 0, .strptr=NULL, .defstrval="default",           TYPE_STRING, 0}, \
   {MACRLC_UL_RI_TPMI_SELECT_POLICY,    HLP_SCHED_POLICY, 0, .strptr=NULL, .defstrval="default",           TYPE_STRING, 0}, \
   {MACRLC_PRE_PROCESSOR_UL_POLICY,     HLP_SCHED_POLICY, 0, .strptr=NULL, .defstrval="default",           TYPE_STRING, 0}, \
+  {MACRLC_DL_TX_OBSERVERS,             HLP_SCHED_OBSERVERS, 0, .strlistptr=NULL, .defstrlistval=NULL,  TYPE_STRINGLIST, 0}, \
   {MACRLC_SPATIAL_STREAM_IDX,          HLP_MACRLC_SPATIAL_STREAM_INDEX, \
                                                                                0, .uptr=NULL,   .defintarrayval=0,          TYPE_INTARRAY,0}, \
 }
@@ -216,6 +219,7 @@
   { .s5 = { NULL } }, /* UL TDA select policy */ \
   { .s5 = { NULL } }, /* UL RI/TPMI select policy */ \
   { .s5 = { NULL } }, /* UL pre-processor policy */ \
+  { .s5 = { NULL } }, /* DL transmission observers */ \
   { .s2 = { NULL } }, /* Spatial stream index */ \
 }
 
