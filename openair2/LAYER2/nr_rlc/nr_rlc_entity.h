@@ -5,6 +5,7 @@
 #ifndef _NR_RLC_ENTITY_H_
 #define _NR_RLC_ENTITY_H_
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "common/utils/time_stat.h"
@@ -113,10 +114,33 @@ typedef struct nr_rlc_entity_s {
   /* buffer status computation */
   nr_rlc_entity_buffer_status_t bstatus;
 
+  /* MAC-owned mirror of bytes_in_buffer (first int32_t of mac_rlc_status_resp_t).
+   * Registered lazily by MAC via nr_mac_rlc_register_mirror(); NULL until then.
+   * When non-NULL, RLC writes the current
+   * status_size + retx_size + tx_size atomically at each RLC API entry-point
+   * exit (oai_api.c). Push helper is inline and field-only — no
+   * function-pointer dispatch, no RX-list walk. */
+  void *mirror;
+
   nr_rlc_statistics_t stats;
   time_average_t *txsdu_avg_time_to_tx;
   int             avg_time_is_on;
 } nr_rlc_entity_t;
+
+/* Inline so RLC-side mutation sites compile down to a load + branch +
+ * atomic store. Sums the three maintained bstatus counters. AM RX path
+ * incrementally maintains bstatus.status_size via the n_missing_sns
+ * counter — each recv_pdu applies an O(1) delta, no walk — so MAC sees
+ * an upper-bound byte count for the next status PDU at every push.
+ * Assumes mac_rlc_status_resp_t.bytes_in_buffer is the first field —
+ * see common/platform_types.h. */
+static inline void nr_rlc_push_mirror_update(nr_rlc_entity_t *e)
+{
+  if (e->mirror == NULL) return;
+  __atomic_store_n((int32_t *)e->mirror,
+                   e->bstatus.status_size + e->bstatus.retx_size + e->bstatus.tx_size,
+                   __ATOMIC_RELAXED);
+}
 
 nr_rlc_entity_t *new_nr_rlc_entity_am(int rx_maxsize,
                                       int tx_maxsize,

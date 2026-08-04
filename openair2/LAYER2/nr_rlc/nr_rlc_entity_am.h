@@ -10,6 +10,22 @@
 #include "nr_rlc_pdu.h"
 #include "nr_rlc_rx_manager.h"
 
+/* One missing byte-range within a single SN. The full NACK set for the
+ * window is a sorted doubly-linked list of these — maintained incrementally
+ * by recv_pdu and check_t_reassembly so generate_status can render in
+ * O(list size) instead of walking the whole RX manager. Per-SN granularity
+ * (sn_start == sn_end always) keeps the maintenance local: a recv_pdu at
+ * SN k only touches records with sn == k. Multi-SN NACK_range merging is
+ * done at emit time in a single forward pass over the list. */
+typedef struct nr_rlc_am_nack_range_s {
+  int sn;                 /* the SN this gap belongs to */
+  int so_start;           /* first missing byte offset, or 0 for fully-empty SN */
+  int so_end;             /* last missing byte offset, or 0xffff for fully-empty SN */
+  int cached_bytes;       /* non-merged encoded NACK record cost — see am_nack_compute_bytes */
+  struct nr_rlc_am_nack_range_s *prev;
+  struct nr_rlc_am_nack_range_s *next;
+} nr_rlc_am_nack_range_t;
+
 typedef struct {
   nr_rlc_entity_t common;
 
@@ -32,6 +48,25 @@ typedef struct {
   int rx_next_highest;
 
   int status_triggered;
+  /* Number of SNs in [rx_next, rx_highest_status) whose SDU is not yet
+   * delivered (data not NULL on the first segment, or no segment at all).
+   * Maintained incrementally by recv_pdu (delta on SN status transitions)
+   * and recomputed only at t_reassembly expiry (the rare path where
+   * rx_highest_status can leap across non-delivered SNs). Used as a
+   * walk-free upper bound on the encoded status PDU size for the MAC
+   * push mirror — exact byte count would need per-SN range tracking. */
+  int n_missing_sns;
+  /* Sorted doubly-linked list of all missing byte-ranges in
+   * [rx_next, rx_highest_status). One entry per gap within a single SN.
+   * Used by generate_status to render the NACK section in O(list) instead
+   * of walking the RX manager in O(PDUs in window). Maintained at the
+   * same hook sites as n_missing_sns. */
+  nr_rlc_am_nack_range_t *nack_head;
+  nr_rlc_am_nack_range_t *nack_tail;
+  /* Sum of cached_bytes across the list. This is the encoded NACK section
+   * cost WITHOUT cross-SN merging — an upper bound on the bytes
+   * generate_status will actually emit (merging only reduces). */
+  int nack_bytes_total;
 
   /* runtime tx */
   int tx_next;

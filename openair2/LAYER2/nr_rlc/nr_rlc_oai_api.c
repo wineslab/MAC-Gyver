@@ -167,6 +167,7 @@ void nr_mac_rlc_data_ind(const module_id_t  module_idP,
       LOG_D(RLC, "RB found! (instance %d channel ID %d) \n", module_idP, ch);
       rb->set_time(rb, get_nr_rlc_current_time());
       rb->recv_pdu(rb, (char *)data[i].buf, data[i].len);
+      nr_rlc_push_mirror_update(rb);
     } else {
       LOG_W(RLC, "no RB found (channel ID %d UE ID %d)\n", ch, ue_id);
     }
@@ -205,6 +206,7 @@ int nr_mac_rlc_multi_data_req(const module_id_t module_idP,
       pdu_siz_len--;
       ret++;
     }
+    nr_rlc_push_mirror_update(rb);
   } else {
     LOG_D(RLC, "MAC PDU failed to get created for channel_idP:%d \n", channel_idP);
     ret = 0;
@@ -238,6 +240,7 @@ tbs_size_t nr_mac_rlc_data_req(const module_id_t  module_idP,
     rb->set_time(rb, get_nr_rlc_current_time());
     maxsize = tb_sizeP;
     ret = rb->generate_pdu(rb, buffer_pP, maxsize);
+    nr_rlc_push_mirror_update(rb);
   } else {
     LOG_D(RLC, "MAC PDU failed to get created for channel_idP:%d \n", channel_idP);
     ret = 0;
@@ -291,6 +294,114 @@ void nr_mac_rlc_status_ind(uint16_t ue_id, frame_t frame, int n_ch, const logica
   nr_rlc_manager_unlock(nr_rlc_ue_manager);
 }
 
+bool nr_mac_rlc_register_mirror(uint16_t ue_id, logical_chan_id_t lcid,
+                                 mac_rlc_status_resp_t *mirror,
+                                 void **entity_out)
+{
+  bool ok = false;
+  nr_rlc_manager_lock(nr_rlc_ue_manager);
+  nr_rlc_ue_t *ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, ue_id);
+  nr_rlc_entity_t *rb = get_rlc_entity_from_lcid(ue, lcid);
+  if (rb != NULL) {
+    rb->mirror = mirror;
+    if (mirror != NULL) {
+      /* Seed mirror under the lock so the caller sees a consistent state
+       * immediately. */
+      __atomic_store_n((int32_t *)mirror,
+                       rb->bstatus.status_size + rb->bstatus.retx_size + rb->bstatus.tx_size,
+                       __ATOMIC_RELAXED);
+    }
+    ok = true;
+  }
+  if (entity_out != NULL)
+    *entity_out = rb;
+  nr_rlc_manager_unlock(nr_rlc_ue_manager);
+  return ok;
+}
+
+tbs_size_t nr_mac_rlc_data_req_direct(void *entity,
+                                       module_id_t module_idP,
+                                       uint16_t ue_id,
+                                       bool gnb_flagP,
+                                       logical_chan_id_t channel_idP,
+                                       tb_size_t tb_sizeP,
+                                       char *buffer_pP)
+{
+  nr_rlc_entity_t *rb = (nr_rlc_entity_t *)entity;
+  int ret;
+
+  nr_rlc_manager_lock(nr_rlc_ue_manager);
+  /* No UE/entity lookup — caller cached the pointer at register_mirror time.
+   * Lifetime is matched by sched_lock: nr_mac_release_ue calls
+   * nr_rlc_remove_ue before mac_remove_nr_ue, both under sched_lock, so an
+   * in-flight scheduler iteration always sees a still-live entity. The
+   * manager lock here serializes against recv_pdu/recv_sdu on other threads. */
+  rb->set_time(rb, get_nr_rlc_current_time());
+  ret = rb->generate_pdu(rb, buffer_pP, tb_sizeP);
+  nr_rlc_push_mirror_update(rb);
+  nr_rlc_manager_unlock(nr_rlc_ue_manager);
+
+  if (gnb_flagP)
+    T(T_ENB_RLC_MAC_DL, T_INT(module_idP), T_INT(ue_id), T_INT(channel_idP), T_INT(ret));
+
+  return ret;
+}
+
+int nr_mac_rlc_multi_data_req_direct(void *entity,
+                                      module_id_t module_idP,
+                                      uint16_t ue_id,
+                                      bool gnb_flagP,
+                                      logical_chan_id_t channel_idP,
+                                      tb_size_t tb_sizeP,
+                                      char *buffer_pP,
+                                      tb_size_t *pdu_siz,
+                                      int pdu_siz_len)
+{
+  nr_rlc_entity_t *rb = (nr_rlc_entity_t *)entity;
+  int ret = 0;
+
+  nr_rlc_manager_lock(nr_rlc_ue_manager);
+  /* Same lifetime contract as data_req_direct: caller-held pointer, sched_lock
+   * protects against UE release racing with this scheduler iteration. */
+  rb->set_time(rb, get_nr_rlc_current_time());
+  while (tb_sizeP - 3 > 0 && pdu_siz_len > 0) {
+    /* Mirror nr_mac_rlc_multi_data_req's layout: reserve 3 bytes for the
+     * MAC subheader before each RLC PDU. Caller fills the subheaders after
+     * the call returns. */
+    pdu_siz[0] = rb->generate_pdu(rb, buffer_pP + 3, tb_sizeP - 3);
+    if (pdu_siz[0] == 0)
+      break;
+    tb_sizeP   -= 3 + pdu_siz[0];
+    buffer_pP  += 3 + pdu_siz[0];
+    pdu_siz++;
+    pdu_siz_len--;
+    ret++;
+  }
+  nr_rlc_push_mirror_update(rb);
+  nr_rlc_manager_unlock(nr_rlc_ue_manager);
+
+  if (gnb_flagP)
+    T(T_ENB_RLC_MAC_DL, T_INT(module_idP), T_INT(ue_id),
+      T_INT(channel_idP), T_INT(ret));
+
+  return ret;
+}
+
+void nr_mac_rlc_advance_time(uint16_t ue_id, logical_chan_id_t lcid)
+{
+  nr_rlc_manager_lock(nr_rlc_ue_manager);
+  nr_rlc_ue_t *ue = nr_rlc_manager_get_ue(nr_rlc_ue_manager, ue_id);
+  nr_rlc_entity_t *rb = get_rlc_entity_from_lcid(ue, lcid);
+  if (rb != NULL) {
+    /* Run timers (t_poll_retransmit, t_reassembly, t_status_prohibit) —
+     * without this, an idle entity would never retransmit or release
+     * status reports. */
+    rb->set_time(rb, get_nr_rlc_current_time());
+    nr_rlc_push_mirror_update(rb);
+  }
+  nr_rlc_manager_unlock(nr_rlc_ue_manager);
+}
+
 rlc_op_status_t nr_rlc_data_req(const protocol_ctxt_t *const ctxt_pP,
                                 const srb_flag_t srb_flagP,
                                 const rb_id_t rb_idP,
@@ -323,6 +434,7 @@ rlc_op_status_t nr_rlc_data_req(const protocol_ctxt_t *const ctxt_pP,
   if (rb != NULL) {
     rb->set_time(rb, get_nr_rlc_current_time());
     rb->recv_sdu(rb, (char *)sdu_pP, sdu_sizeP, muiP);
+    nr_rlc_push_mirror_update(rb);
   } else {
     LOG_E(RLC, "%s:%d:%s: fatal: SDU sent to unknown RB\n", __FILE__, __LINE__, __FUNCTION__);
   }

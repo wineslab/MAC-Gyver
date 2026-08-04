@@ -663,8 +663,17 @@ typedef struct {
 
   /// total amount of data awaiting for this UE
   uint32_t num_total_bytes;
-  /// per-LC status data
+  /// per-LC status data — kept fresh by RLC via the push mirror
+  /// (nr_mac_rlc_register_mirror). MAC reads bytes_in_buffer directly with
+  /// an atomic load; no RLC call per slot.
   mac_rlc_status_resp_t rlc_status[NR_MAX_NUM_LCID];
+  /// per-LC mirror-registration tracking — set true after the first successful
+  /// nr_mac_rlc_register_mirror call for this (UE, LC).
+  bool rlc_mirror_registered[NR_MAX_NUM_LCID];
+  /// per-LC opaque RLC entity pointer cached from nr_mac_rlc_register_mirror,
+  /// used by nr_mac_rlc_data_req_direct to skip the O(N) UE-manager scan +
+  /// entity lookup on every TB build. Valid for the UE's lifetime
+  void *rlc_entity[NR_MAX_NUM_LCID];
 
   /// Estimation of HARQ from BLER
   NR_bler_stats_t dl_bler_stats;

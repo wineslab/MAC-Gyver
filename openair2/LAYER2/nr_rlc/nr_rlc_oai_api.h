@@ -6,6 +6,8 @@
  * \brief       Header file for nr_rlc_oai_api
  */
 
+#include <stdbool.h>
+
 #include "NR_RLC-BearerConfig.h"
 #include "NR_RLC-Config.h"
 #include "NR_LogicalChannelIdentity.h"
@@ -57,6 +59,78 @@ rlc_op_status_t nr_rlc_data_req(const protocol_ctxt_t *const ctxt_pP,
                                 sdu_size_t sdu_sizeP,
                                 uint8_t *sdu_pP);
 void nr_mac_rlc_status_ind(uint16_t ue_id, frame_t frame, int n_ch, const logical_chan_id_t *ch, mac_rlc_status_resp_t *ret);
+
+/* Register a MAC-owned mirror for the (ue_id, lcid) RLC entity. After this
+ * call returns, RLC atomically writes (status_size + retx_size + tx_size)
+ * into the first int32_t of *mirror (assumed to be
+ * mac_rlc_status_resp_t.bytes_in_buffer) at each RLC API entry-point exit.
+ * MAC can then read its own copy with no RLC call. Pass mirror=NULL to
+ * unregister.
+ *
+ * If entity_out is non-NULL, *entity_out is populated with the opaque RLC
+ * entity pointer on success. The caller can pass this back to
+ * nr_mac_rlc_data_req_direct() to skip the O(N) UE-manager scan + entity
+ * lookup on every data fetch. The pointer is valid until the UE is removed
+ * (see nr_mac_release_ue — MAC must drop the cached pointer before RLC
+ * frees the entity, which the canonical release path already does because
+ * mac_remove_nr_ue runs after nr_rlc_remove_ue under the same sched_lock).
+ *
+ * Returns true if the (ue, lcid) had a live RLC entity at the time of the
+ * call; false if no entity existed (caller should retry on a later slot
+ * once bearer setup has propagated). */
+bool nr_mac_rlc_register_mirror(uint16_t ue_id, logical_chan_id_t lcid,
+                                 mac_rlc_status_resp_t *mirror,
+                                 void **entity_out);
+
+/* Fast variant of nr_mac_rlc_data_req for callers that hold a cached entity
+ * pointer obtained from nr_mac_rlc_register_mirror. Skips the manager scan +
+ * lookup. Still acquires the manager lock internally to serialize against
+ * other RLC API entry points (recv_pdu, recv_sdu) that may run on other
+ * threads.
+ *
+ * UB if `entity` is NULL or stale (entity freed via nr_rlc_remove_ue). The
+ * caller is responsible for invalidating its cached pointer before the
+ * canonical UE-release path frees the entity. */
+tbs_size_t nr_mac_rlc_data_req_direct(void *entity,
+                                       module_id_t module_idP,
+                                       uint16_t ue_id,
+                                       bool gnb_flagP,
+                                       logical_chan_id_t channel_idP,
+                                       tb_size_t tb_sizeP,
+                                       char *buffer_pP);
+
+/* Batched variant of nr_mac_rlc_multi_data_req that takes a cached entity
+ * pointer. Generates up to pdu_siz_len RLC PDUs into buffer_pP under one
+ * manager-lock acquire, leaving sizeof(NR_MAC_SUBHEADER_LONG)=3 bytes of
+ * reserved header space before each PDU. Per-PDU sizes are written to
+ * pdu_siz[]. Stops when:
+ *   - the budget tb_sizeP is exhausted (less than 4 bytes left), OR
+ *   - pdu_siz_len PDUs have been emitted, OR
+ *   - rb->generate_pdu returns 0 (nothing more to send).
+ *
+ * Total bytes written (headers + PDU data) ≤ tb_sizeP. Caller is responsible
+ * for filling in each NR_MAC_SUBHEADER_LONG using pdu_siz[j] afterward.
+ *
+ * Same lifetime constraint as nr_mac_rlc_data_req_direct: UB if `entity` is
+ * NULL or stale.
+ *
+ * Returns the number of PDUs generated. */
+int nr_mac_rlc_multi_data_req_direct(void *entity,
+                                      module_id_t module_idP,
+                                      uint16_t ue_id,
+                                      bool gnb_flagP,
+                                      logical_chan_id_t channel_idP,
+                                      tb_size_t tb_sizeP,
+                                      char *buffer_pP,
+                                      tb_size_t *pdu_siz,
+                                      int pdu_siz_len);
+
+/* Drive the (ue, lcid) entity's set_time so its timers
+ * (t_poll_retransmit, t_reassembly, t_status_prohibit) can fire and pushes
+ * any resulting state change into the mirror. MAC must call this
+ * periodically (e.g., once per slot per active LC) since with the push
+ * model the per-slot nr_mac_rlc_status_ind() call is gone. */
+void nr_mac_rlc_advance_time(uint16_t ue_id, logical_chan_id_t lcid);
 
 void nr_rlc_add_srb(int ue_id, int srb_id, const NR_RLC_BearerConfig_t *rlc_BearerConfig);
 void nr_rlc_add_drb(int ue_id, int drb_id, const NR_RLC_BearerConfig_t *rlc_BearerConfig);

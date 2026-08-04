@@ -146,6 +146,182 @@ static int sdu_delivered(nr_rlc_entity_am_t *entity, int sn)
   return l != NULL && l->data == NULL;
 }
 
+/* True if 'sn' currently sits inside the NACK reporting range
+ * [rx_next, rx_highest_status) AND its SDU has not been delivered. This is
+ * exactly the condition that makes 'sn' contribute one NACK record to the
+ * next generate_status emit, so it's what n_missing_sns tracks. */
+static inline int sn_is_missing(nr_rlc_entity_am_t *entity, int sn)
+{
+  return sn_compare_rx(entity, sn, entity->rx_highest_status) < 0
+         && !sdu_delivered(entity, sn);
+}
+
+/*************************************************************************/
+/* NACK range list — incremental gap tracking                            */
+/*************************************************************************/
+
+/* Encoded bytes for one missing range record, mirroring missing_size()'s
+ * formula for the sn_start == sn_end case (per-SN granularity in our list).
+ *   so_start == 0 && so_end == 0xffff (fully-empty SN) → NACK_SN only
+ *   else (partial SN gap)                              → NACK_SN + SO_START/END
+ * r_bits = 3 for sn_field_length=18, 1 for sn_field_length=12. */
+static int am_nack_compute_bytes(nr_rlc_entity_am_t *entity, int so_start, int so_end)
+{
+  int r_bits = entity->sn_field_length == 18 ? 3 : 1;
+  int header_bits = entity->sn_field_length + 3 + r_bits;
+  if (so_start == 0 && so_end == 0xffff)
+    return header_bits / 8;
+  return (header_bits + 16 * 2) / 8;
+}
+
+static nr_rlc_am_nack_range_t *am_nack_alloc(nr_rlc_entity_am_t *entity,
+                                              int sn, int so_start, int so_end)
+{
+  nr_rlc_am_nack_range_t *n = calloc(1, sizeof(*n));
+  if (n == NULL) {
+    LOG_E(RLC, "%s:%d:%s: out of memory\n", __FILE__, __LINE__, __FUNCTION__);
+    exit(1);
+  }
+  n->sn = sn;
+  n->so_start = so_start;
+  n->so_end = so_end;
+  n->cached_bytes = am_nack_compute_bytes(entity, so_start, so_end);
+  return n;
+}
+
+/* Insert `node` before `before`. If before == NULL, append at tail. */
+static void am_nack_insert_before(nr_rlc_entity_am_t *entity,
+                                   nr_rlc_am_nack_range_t *node,
+                                   nr_rlc_am_nack_range_t *before)
+{
+  node->next = before;
+  if (before != NULL) {
+    node->prev = before->prev;
+    before->prev = node;
+  } else {
+    node->prev = entity->nack_tail;
+    entity->nack_tail = node;
+  }
+  if (node->prev != NULL)
+    node->prev->next = node;
+  else
+    entity->nack_head = node;
+  entity->nack_bytes_total += node->cached_bytes;
+}
+
+static void am_nack_remove(nr_rlc_entity_am_t *entity,
+                            nr_rlc_am_nack_range_t *node)
+{
+  if (node->prev != NULL)
+    node->prev->next = node->next;
+  else
+    entity->nack_head = node->next;
+  if (node->next != NULL)
+    node->next->prev = node->prev;
+  else
+    entity->nack_tail = node->prev;
+  entity->nack_bytes_total -= node->cached_bytes;
+  free(node);
+}
+
+static void am_nack_free_all(nr_rlc_entity_am_t *entity)
+{
+  nr_rlc_am_nack_range_t *n = entity->nack_head;
+  while (n != NULL) {
+    nr_rlc_am_nack_range_t *next = n->next;
+    free(n);
+    n = next;
+  }
+  entity->nack_head = NULL;
+  entity->nack_tail = NULL;
+  entity->nack_bytes_total = 0;
+}
+
+/* Find the first record with sn >= target_sn (in rx-modulus order), or NULL
+ * if all records sort before target_sn. Linear scan — list is short
+ * (~N_NACK_records ≈ tens to low hundreds in typical workloads). */
+static nr_rlc_am_nack_range_t *am_nack_find_first_ge(nr_rlc_entity_am_t *entity,
+                                                     int target_sn)
+{
+  nr_rlc_am_nack_range_t *n = entity->nack_head;
+  while (n != NULL && sn_compare_rx(entity, n->sn, target_sn) < 0)
+    n = n->next;
+  return n;
+}
+
+/* Drop every record for 'sn' and rebuild from the current RX manager state.
+ * Records are inserted sorted; new records for this SN go after any record
+ * with a strictly-smaller sn and before any record with strictly-greater sn.
+ *
+ * Called from the per-SN hook sites (recv_pdu post-mutation, t_reassembly's
+ * per-SN walk over the window expansion). Cost is bounded by the segments
+ * received for this single SN (typically 1–3) plus the existing records for
+ * this SN (typically 0–2) — no traversal of the full RX list. */
+static void am_nack_rebuild_sn(nr_rlc_entity_am_t *entity, int sn)
+{
+  /* If sn is no longer in window or already delivered, just drop any
+   * stale records for it. */
+  int in_window = sn_compare_rx(entity, sn, entity->rx_highest_status) < 0
+                  && sn_compare_rx(entity, sn, entity->rx_next) >= 0;
+  /* (rx_next comparison: sn_compare_rx returns modulus_rx(sn) - 0, always
+   * >= 0 by construction of modulus_rx. So the second test is trivially
+   * true; we leave it for documentation.) */
+
+  /* Find the first record with sn >= our sn, and unlink all that match. */
+  nr_rlc_am_nack_range_t *n = am_nack_find_first_ge(entity, sn);
+  while (n != NULL && n->sn == sn) {
+    nr_rlc_am_nack_range_t *next = n->next;
+    am_nack_remove(entity, n);
+    n = next;
+  }
+  /* `n` is now the first record with sn strictly > our sn (or NULL),
+   * which is where new records for sn should be inserted before. */
+  nr_rlc_am_nack_range_t *insert_before = n;
+
+  if (!in_window || sdu_delivered(entity, sn))
+    return;
+
+  /* Walk this SN's segment list (sorted by so) and emit a record for
+   * every byte gap. */
+  nr_rlc_pdu_t *p = nr_rlc_rx_manager_get_pdu_from_sn(entity->rx, sn);
+  int prev_end = 0;  /* next byte we haven't accounted for */
+  int saw_last = 0;
+  while (p != NULL) {
+    if (p->so > prev_end) {
+      /* gap [prev_end, p->so - 1] */
+      nr_rlc_am_nack_range_t *gap = am_nack_alloc(entity, sn, prev_end, p->so - 1);
+      am_nack_insert_before(entity, gap, insert_before);
+    }
+    int seg_end = p->so + p->size;  /* one past last byte received */
+    if (seg_end > prev_end)
+      prev_end = seg_end;
+    if (p->is_last)
+      saw_last = 1;
+    p = p->next;
+  }
+  if (!saw_last) {
+    /* Trailing gap [prev_end, 0xffff] — SDU end not yet seen, so we
+     * NACK to end-of-SDU as the encoder does. */
+    nr_rlc_am_nack_range_t *gap = am_nack_alloc(entity, sn, prev_end, 0xffff);
+    am_nack_insert_before(entity, gap, insert_before);
+  }
+}
+
+/* Writes bstatus.status_size — the value the MAC push mirror exposes to the
+ * scheduler — from the explicit NACK-range list. The list-derived total is
+ * exact for the records as stored (per-SN, no NACK_range merging); the
+ * actual emit by generate_status may merge consecutive fully-empty SN
+ * records into multi-SN NACK_range records and end up slightly smaller.
+ * So this is a tight upper bound — never under-allocates. */
+static inline void am_update_bstatus_status_size(nr_rlc_entity_am_t *entity)
+{
+  if (!entity->status_triggered) {
+    entity->common.bstatus.status_size = 0;
+    return;
+  }
+  entity->common.bstatus.status_size = 3 + entity->nack_bytes_total;
+}
+
 /* check if there is some missing bytes before the last received of SDU sn */
 /* todo: be sure that when no byte was received or the SDU has already been
  *       processed then the SDU has no missing byte
@@ -829,6 +1005,13 @@ void nr_rlc_entity_am_recv_pdu(nr_rlc_entity_t *_entity,
     goto discard;
   }
 
+  /* Snapshot: was 'sn' contributing one NACK record before this PDU?
+   * sn_is_missing() reads the *current* (pre-mutation) RX manager state
+   * and the *current* rx_highest_status. After add_pdu + reception_actions
+   * below, both can change; the post-state check determines whether to
+   * apply a -1 delta. */
+  int sn_was_missing = sn_is_missing(entity, sn);
+
   /* put in pdu reception list */
   entity->rx_size += data_size;
   pdu = nr_rlc_new_pdu(sn, so, is_first, is_last,
@@ -838,6 +1021,21 @@ void nr_rlc_entity_am_recv_pdu(nr_rlc_entity_t *_entity,
   /* do reception actions (38.322 5.2.3.2.3) */
   LOG_D(RLC, "RLC received PDU sn %d so %d is_first %d is_last %d data_size = %d \n", sn, so, is_first, is_last, data_size);
   reception_actions(entity, pdu);
+
+  /* Post-mutation: did 'sn' stop being a missing in-window NACK source?
+   * Two ways yes: SDU completed and got reassembled (delivered, data NULL)
+   * OR rx_next advanced past 'sn' (manager freed it — get_pdu_from_sn
+   * returns NULL, so sn_is_missing() reports false). Either path → -1.
+   * reception_actions only ever advances rx_highest_status past delivered
+   * SNs, so any window growth here adds zero to the counter. */
+  if (sn_was_missing && !sn_is_missing(entity, sn))
+    entity->n_missing_sns--;
+
+  /* Rebuild this SN's NACK records to reflect the new segment list.
+   * Cheap: O(segments_for_this_sn + existing_records_for_this_sn). The
+   * old records (if any) are removed; new ones added only if the SN is
+   * still in window and not delivered. */
+  am_nack_rebuild_sn(entity, sn);
 
   if (p) {
     /* 38.322 5.3.4 says status triggering should be delayed
@@ -853,6 +1051,7 @@ void nr_rlc_entity_am_recv_pdu(nr_rlc_entity_t *_entity,
       LOG_D(RLC, "warning: STATUS triggerered but should be delayed according to specs\n");
     }
   }
+  am_update_bstatus_status_size(entity);
 
   return;
 
@@ -861,8 +1060,10 @@ err:
   goto discard;
 
 discard:
-  if (p)
+  if (p) {
     entity->status_triggered = 1;
+    am_update_bstatus_status_size(entity);
+  }
 
   entity->common.stats.rxpdu_dd_pkts++;
   entity->common.stats.rxpdu_dd_bytes += size;
@@ -1372,8 +1573,6 @@ static int generate_status(nr_rlc_entity_am_t *entity, char *buffer, int size)
   int                  last_nack;
   int                  ack_sn;
   missing_data_t       m;
-  nr_rlc_pdu_t         *cur;
-  int                  check_head = 1;
   nr_rlc_pdu_encoder_t encoder;
   int                  e1_byte;
   int                  e1_bit;
@@ -1393,38 +1592,49 @@ static int generate_status(nr_rlc_entity_am_t *entity, char *buffer, int size)
   /* first 3 bytes, ack_sn and e1 will be set later */
   nr_rlc_pdu_encoder_put_bits(&encoder, 0, 8*3);
 
-  cur = get_first_rx_pdu(entity);
-
-  /* store the position of the e1 bit to be set if
-   * there is a nack following
-   */
+  /* store the position of the e1 bit to be set if there is a nack following */
   e1_byte = 2;
   e1_bit = entity->sn_field_length == 18 ? 1 : 7;
 
-  while (cur != NULL) {
-    m = next_missing(entity, cur, check_head);
-    check_head = 0;
+  /* Walk the explicit NACK-range list (per-SN granularity) and emit. To
+   * match the byte cost of next_missing-driven encoding, we greedily merge
+   * consecutive records whose trailing edge is end-of-SN (so_end == 0xffff)
+   * with a follower at the next SN starting at so_start == 0 — i.e., across
+   * fully-empty SN runs. generate_missing then handles the 255-SN range
+   * splitting internally. */
+  nr_rlc_am_nack_range_t *node = entity->nack_head;
+  generation_truncated = 0;
+  while (node != NULL && !generation_truncated) {
+    int g_sn_start = node->sn;
+    int g_so_start = node->so_start;
+    int g_sn_end   = node->sn;
+    int g_so_end   = node->so_end;
+    nr_rlc_am_nack_range_t *next = node->next;
+    while (next != NULL
+           && g_so_end == 0xffff
+           && next->so_start == 0
+           && next->sn == (g_sn_end + 1) % entity->sn_modulus) {
+      g_sn_end = next->sn;
+      g_so_end = next->so_end;
+      next = next->next;
+    }
 
-    /* stop here if no more nack to report */
-    if (m.sn_start == -1)
-      break;
+    m.sn_start = g_sn_start;
+    m.so_start = g_so_start;
+    m.sn_end   = g_sn_end;
+    m.so_end   = g_so_end;
+    m.next     = NULL;  /* unused by generate_missing */
 
-    generation_truncated = 0;
     ln = generate_missing(entity, &encoder, &m, &e1_byte, &e1_bit,
                           &generation_truncated, &so_end_address);
-    /* remember the last nack put, if any */
     if (ln != -1)
       last_nack = ln;
-    /* if generation was truncated and so_end was put, we force its value to
-     * 0xffff (end of SDU) because we don't know what missing nack information
-     * was supposed to be put, so we nack until the end of the PDU to be sure
-     */
     if (generation_truncated && so_end_address != NULL) {
       so_end_address[0] = 0xff;
       so_end_address[1] = 0xff;
     }
 
-    cur = m.next;
+    node = next;
   }
 
   /* put ack_sn, which is last_nack + 1 */
@@ -1438,8 +1648,36 @@ static int generate_status(nr_rlc_entity_am_t *entity, char *buffer, int size)
     buffer[2] |= (ack_sn & 0x3f) << 2;
   }
 
-  /* reset the trigger */
+  /* reset the trigger; n_missing_sns and the nack list are unchanged (the
+   * underlying RX state didn't move — only its reportability flag did).
+   * bstatus.status_size goes to 0 because status_triggered just cleared. */
   entity->status_triggered = 0;
+  entity->common.bstatus.status_size = 0;
+
+  /* Debug-only invariants:
+   *   (a) n_missing_sns counter matches a fresh window walk — catches drift
+   *       in recv_pdu's delta logic or check_t_reassembly's boundary walk.
+   *   (b) the list-derived bound we handed to MAC must be ≥ the bytes we
+   *       actually emitted; otherwise we'd have under-allocated. */
+#ifndef NDEBUG
+  {
+    int n_walked = 0;
+    int s = entity->rx_next;
+    while (s != entity->rx_highest_status) {
+      if (!sdu_delivered(entity, s)) n_walked++;
+      s = (s + 1) % entity->sn_modulus;
+    }
+    if (n_walked != entity->n_missing_sns) {
+      LOG_E(RLC, "n_missing_sns drift: counter=%d walked=%d\n",
+            entity->n_missing_sns, n_walked);
+    }
+    int list_bound = 3 + entity->nack_bytes_total;
+    if (encoder.byte > list_bound) {
+      LOG_E(RLC, "nack list under-counted: emitted %d > list %d (n=%d nack_bytes=%d)\n",
+            encoder.byte, list_bound, entity->n_missing_sns, entity->nack_bytes_total);
+    }
+  }
+#endif
 
   /* start t_status_prohibit */
   entity->t_status_prohibit_start = entity->t_current;
@@ -1961,13 +2199,41 @@ static void check_t_reassembly(nr_rlc_entity_am_t *entity)
         __FILE__, __LINE__, __FUNCTION__);
 
   /* update RX_Highest_Status */
+  int old_rx_highest_status = entity->rx_highest_status;
   sn = entity->rx_next_status_trigger;
   while (sdu_delivered(entity, sn))
     sn = (sn + 1) % entity->sn_modulus;
   entity->rx_highest_status = sn;
 
+  /* The window's upper bound just moved. Walk only the symmetric difference
+   * (typically a handful of SNs — the advance distance), not the full window.
+   *   Grew  [OLD, NEW): each non-delivered SN enters the NACK set → +1,
+   *                     plus rebuild its NACK records (could be 0 records
+   *                     if it turned out delivered, 1 if fully empty, more
+   *                     if partial with multiple gaps).
+   *   Shrank [NEW, OLD): each non-delivered SN leaves the NACK set → -1,
+   *                      and we drop its records by rebuilding (now-out-of-
+   *                      window check inside rebuild emits nothing). */
+  int cmp = sn_compare_rx(entity, entity->rx_highest_status, old_rx_highest_status);
+  if (cmp > 0) {
+    int s = old_rx_highest_status;
+    while (s != entity->rx_highest_status) {
+      if (!sdu_delivered(entity, s)) entity->n_missing_sns++;
+      am_nack_rebuild_sn(entity, s);
+      s = (s + 1) % entity->sn_modulus;
+    }
+  } else if (cmp < 0) {
+    int s = entity->rx_highest_status;
+    while (s != old_rx_highest_status) {
+      if (!sdu_delivered(entity, s)) entity->n_missing_sns--;
+      am_nack_rebuild_sn(entity, s);
+      s = (s + 1) % entity->sn_modulus;
+    }
+  }
+
   /* trigger status report */
   entity->status_triggered = 1;
+  am_update_bstatus_status_size(entity);
 
   if (sn_compare_rx(entity, entity->rx_next_highest,
                     (entity->rx_highest_status+1) % entity->sn_modulus) > 0 ||
@@ -2080,8 +2346,12 @@ static void clear_entity(nr_rlc_entity_am_t *entity)
 
   entity->retransmit_list = NULL;
 
-  entity->common.bstatus.tx_size   = 0;
-  entity->common.bstatus.retx_size = 0;
+  entity->common.bstatus.tx_size     = 0;
+  entity->common.bstatus.retx_size   = 0;
+  entity->common.bstatus.status_size = 0;
+
+  entity->n_missing_sns = 0;
+  am_nack_free_all(entity);
 }
 
 void nr_rlc_entity_am_reestablishment(nr_rlc_entity_t *_entity)

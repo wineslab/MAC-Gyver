@@ -303,42 +303,31 @@ static uint32_t update_dlsch_buffer(frame_t frame, slot_t slot, NR_UE_info_t *UE
 {
   NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
   sched_ctrl->num_total_bytes = 0;
-  int dl_pdus_total = 0;
 
-  logical_chan_id_t ch[NR_MAX_NUM_LCID] = {0};
-  int n = 0;
-  /* loop over all activated logical channels */
-  FOR_EACH_SEQ_ARR(const nr_lc_config_t *, c, &sched_ctrl->lc_config ) {
+  /* Push model: each active LC's rlc_status[lcid].bytes_in_buffer is kept
+   * fresh by RLC. At each RLC API entry-point exit (recv_pdu, recv_sdu,
+   * generate_pdu, advance_time) RLC writes status_size + retx_size +
+   * tx_size atomically into the mirror. Registration is lazy with retry
+   * if the entity isn't set up yet. nr_mac_rlc_advance_time keeps RLC
+   * timers ticking — the per-slot status_ind call that used to drive
+   * them is gone. */
+  FOR_EACH_SEQ_ARR(const nr_lc_config_t *, c, &sched_ctrl->lc_config) {
     logical_chan_id_t lcid = c->lcid;
     if (c->suspended || (lcid == DL_SCH_LCID_DTCH && nr_timer_is_active(&sched_ctrl->transm_interrupt))) {
       memset(&sched_ctrl->rlc_status[lcid], 0, sizeof(sched_ctrl->rlc_status[lcid]));
       continue;
     }
-    ch[n++] = lcid;
-  }
-
-  mac_rlc_status_resp_t ret[NR_MAX_NUM_LCID] = {0};
-  nr_mac_rlc_status_ind(UE->rnti, frame, n, ch, ret);
-
-  for (int i = 0; i < n; ++i) {
-    logical_chan_id_t lcid = ch[i];
-
-    if (ret[i].bytes_in_buffer == 0)
-      continue;
-
-    sched_ctrl->rlc_status[lcid] = ret[i];
-    dl_pdus_total += sched_ctrl->rlc_status[lcid].pdus_in_buffer;
-    sched_ctrl->num_total_bytes += sched_ctrl->rlc_status[lcid].bytes_in_buffer;
-    LOG_D(MAC,
-          "%4d.%2d UE %04x LCID %d status: %d bytes, %d PDUs, total buffer %d bytes %d PDUs\n",
-          frame,
-          slot,
-          UE->rnti,
-          lcid,
-          ret[i].bytes_in_buffer,
-          ret[i].pdus_in_buffer,
-          sched_ctrl->num_total_bytes,
-          dl_pdus_total);
+    if (!sched_ctrl->rlc_mirror_registered[lcid]) {
+      if (nr_mac_rlc_register_mirror(UE->rnti, lcid, &sched_ctrl->rlc_status[lcid],
+                                      &sched_ctrl->rlc_entity[lcid]))
+        sched_ctrl->rlc_mirror_registered[lcid] = true;
+    }
+    nr_mac_rlc_advance_time(UE->rnti, lcid);
+    /* Atomic load to pair with RLC's __atomic_store_n(RELAXED). */
+    int32_t bytes = __atomic_load_n(
+        (int32_t *)&sched_ctrl->rlc_status[lcid].bytes_in_buffer,
+        __ATOMIC_RELAXED);
+    sched_ctrl->num_total_bytes += bytes;
   }
   return sched_ctrl->num_total_bytes;
 }
@@ -1094,24 +1083,30 @@ static void generate_dl_mac_pdu(gNB_MAC_INST *mac,
 
         int lcid_bytes = 0;
         int lcid_remaining = lcid_alloc[lcid];
-        while (bufEnd - buf > sizeof(NR_MAC_SUBHEADER_LONG) + 1 && lcid_remaining > 0) {
+        void *rb_cached = sched_ctrl->rlc_entity[lcid];
+        /* Batched fetch: one lock acquire per LC instead of one per PDU.
+         * Budget = lcid_remaining + one subheader (so that even when the
+         * first generate_pdu fills the whole data budget, the subsequent
+         * iterations inside multi_data_req still see at least 3 bytes for
+         * the next subheader and exit cleanly). The function reserves 3
+         * bytes per PDU internally, so total RLC data ≤ lcid_remaining. */
+        tb_size_t budget = min(lcid_remaining + (int)sizeof(NR_MAC_SUBHEADER_LONG),
+                               (int)(bufEnd - buf));
+        tb_size_t pdu_siz[MAX_NUM_DATA_REQ];
+        int num = rb_cached != NULL
+            ? nr_mac_rlc_multi_data_req_direct(rb_cached, module_id, rnti, true, lcid,
+                                                budget, (char *)buf,
+                                                pdu_siz, sizeofArray(pdu_siz))
+            : nr_mac_rlc_multi_data_req(module_id, rnti, true, lcid,
+                                         budget, (char *)buf,
+                                         pdu_siz, sizeofArray(pdu_siz));
+        for (int j = 0; j < num; ++j) {
           NR_MAC_SUBHEADER_LONG *header = (NR_MAC_SUBHEADER_LONG *)buf;
-          const rlc_buffer_occupancy_t ndata = min(lcid_remaining, bufEnd - buf - sizeof(NR_MAC_SUBHEADER_LONG));
-          tbs_size_t len = nr_mac_rlc_data_req(module_id, rnti, true, lcid, ndata, (char *)buf + sizeof(NR_MAC_SUBHEADER_LONG));
+          tbs_size_t len = pdu_siz[j];
           LOG_D(NR_MAC,
-                "%4d.%2d RNTI %04x: %d bytes from %s %d (ndata %d, remaining size %ld)\n",
-                frame,
-                slot,
-                rnti,
-                len,
-                lcid < 4 ? "DCCH" : "DTCH",
-                lcid,
-                ndata,
-                bufEnd - buf - sizeof(NR_MAC_SUBHEADER_LONG));
-
-          if (len == 0)
-            break;
-
+                "%4d.%2d RNTI %04x: %d bytes from %s %d\n",
+                frame, slot, rnti, len,
+                lcid < 4 ? "DCCH" : "DTCH", lcid);
           T(T_GNB_MAC_LCID_DL,
             T_INT(rnti),
             T_INT(frame),
