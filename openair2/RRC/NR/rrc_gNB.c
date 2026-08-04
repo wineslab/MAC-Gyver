@@ -1095,12 +1095,23 @@ static void cuup_notify_reestablishment(gNB_RRC_INST *rrc, gNB_RRC_UE_t *ue_p)
     return;
   }
 
+  /* A UE may be CU-UP-associated with 0 active PDU sessions during a transient
+   * (e.g. previous PDU session was released by the CN, UE retries RRC
+   * Re-establishment before context fully tears down).  Logging a warning and
+   * skipping the E1 notification is correct here — the previous DevAssert
+   * crashed nr-softmodem on every reestablishment without PDUs, which is
+   * extremely common at low SNR. */
+  uint16_t num_pdu_sessions = seq_arr_size(&ue_p->pduSessions);
+  if (num_pdu_sessions == 0) {
+    LOG_W(NR_RRC, "UE %d: RRC re-establishment with 0 active PDU sessions — skipping CU-UP notify\n",
+          ue_p->rrc_ue_id);
+    return;
+  }
+
   e1ap_bearer_mod_req_t req = {
       .gNB_cu_cp_ue_id = ue_p->rrc_ue_id,
       .gNB_cu_up_ue_id = ue_p->rrc_ue_id,
   };
-  uint16_t num_pdu_sessions = seq_arr_size(&ue_p->pduSessions);
-  DevAssert(num_pdu_sessions > 0);
   req.pduSessionMod = calloc_or_fail(num_pdu_sessions, sizeof(*req.pduSessionMod));
 
   bool um_on_default_drb = rrc->configuration.um_on_default_drb;
