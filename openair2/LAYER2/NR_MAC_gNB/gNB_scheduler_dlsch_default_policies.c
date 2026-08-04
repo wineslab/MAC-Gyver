@@ -14,6 +14,7 @@
 
 #include "common/utils/nr/nr_common.h"
 #include "gNB_scheduler_dlsch_default_policies.h"
+#include "nr_sched_registries.h"
 /*MAC*/
 #include "NR_MAC_COMMON/nr_mac.h"
 #include "NR_MAC_gNB/nr_mac_gNB.h"
@@ -45,6 +46,7 @@ void nr_dl_ri_pmi_select_default(const gNB_MAC_INST *mac, nr_dl_candidate_t *can
     }
   }
 }
+SCHED_REGISTRY_ADD(dl_ri_pmi_select, default, nr_dl_ri_pmi_select_default);
 
 // Default TDA selector: picks the slot-wide TDA index from get_dl_tda(),
 // then resolves tda_info per candidate using each UE's own BWP / search
@@ -99,6 +101,7 @@ int nr_dl_tda_select_default(const gNB_MAC_INST *mac, nr_dl_candidate_t *candida
   }
   return n_valid;
 }
+SCHED_REGISTRY_ADD(dl_tda_select, default, nr_dl_tda_select_default);
 
 static int compare_dl_pf_ptrs(const void *a, const void *b)
 {
@@ -141,6 +144,7 @@ int nr_dl_beam_select_default(NR_beam_info_t *beam_info,
   }
   return n_valid;
 }
+SCHED_REGISTRY_ADD(dl_beam_select, default, nr_dl_beam_select_default);
 
 void nr_dl_mcs_select_default(const gNB_MAC_INST *mac, nr_dl_candidate_t *candidates, int n_candidates)
 {
@@ -170,6 +174,7 @@ void nr_dl_mcs_select_default(const gNB_MAC_INST *mac, nr_dl_candidate_t *candid
       cand->UE->UE_sched_ctrl.dl_bler_stats.mcs = mcs;
   }
 }
+SCHED_REGISTRY_ADD(dl_mcs_select, default, nr_dl_mcs_select_default);
 
 static int compare_dl_pf_rb_ptrs(const void *a, const void *b)
 {
@@ -278,6 +283,7 @@ int nr_dl_proportional_fair(const nr_dl_sched_params_t *params, nr_dl_candidate_
 
   return n_scheduled;
 }
+SCHED_REGISTRY_ADD(dl_rb_alloc, proportional_fair, nr_dl_proportional_fair);
 
 void nr_dl_lcid_alloc_default(const gNB_MAC_INST *mac,
                               const nr_dl_candidate_t *candidate,
@@ -290,3 +296,4 @@ void nr_dl_lcid_alloc_default(const gNB_MAC_INST *mac,
   for (int lcid = 0; lcid < NR_MAX_NUM_LCID; lcid++)
     lcid_alloc[lcid] = candidate->pending_bytes_per_lcid[lcid];
 }
+SCHED_REGISTRY_ADD(dl_lcid_alloc, default, nr_dl_lcid_alloc_default);

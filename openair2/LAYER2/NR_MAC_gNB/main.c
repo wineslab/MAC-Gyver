@@ -300,26 +300,8 @@ void mac_top_init_gNB(ngran_node_t node_type,
 
       uid_linear_allocator_init(&RC.nrmac[i]->UE_info.uid_allocator);
 
-      RC.nrmac[i]->ul_ri_tpmi_select = nr_ul_ri_tpmi_select_default;
-      RC.nrmac[i]->ul_tda_select = nr_ul_tda_select_default;
-      RC.nrmac[i]->ul_beam_select = nr_ul_beam_select_default;
-      RC.nrmac[i]->ul_mcs_select = nr_ul_mcs_select_default;
-      RC.nrmac[i]->ul_rb_alloc = nr_ul_proportional_fair;
-
-      RC.nrmac[i]->dl_lcid_alloc = nr_dl_lcid_alloc_default;
-
-      if (get_softmodem_params()->phy_test) {
-        RC.nrmac[i]->pre_processor_dl = nr_preprocessor_phytest;
-        RC.nrmac[i]->pre_processor_ul = nr_ul_preprocessor_phytest;
-      } else {
-        RC.nrmac[i]->pre_processor_dl = nr_dlsch_preprocessor;
-        RC.nrmac[i]->pre_processor_ul = nr_ulsch_preprocessor;
-        RC.nrmac[i]->dl_ri_pmi_select = nr_dl_ri_pmi_select_default;
-        RC.nrmac[i]->dl_mcs_select = nr_dl_mcs_select_default;
-        RC.nrmac[i]->dl_beam_select = nr_dl_beam_select_default;
-        RC.nrmac[i]->dl_tda_select = nr_dl_tda_select_default;
-        RC.nrmac[i]->dl_rb_alloc = nr_dl_proportional_fair;
-      }
+      /* DL/UL scheduler function pointers are populated by RCconfig_NR_MACRLC
+       * via the runtime registry in nr_sched_hooks.def and openair2/GNB_APP/gnb_config.c. */
       if (!IS_SOFTMODEM_NOSTATS)
         threadCreate(&RC.nrmac[i]->stats_thread,
                      nrmac_stats_thread,

@@ -27,6 +27,8 @@
 #include "asn_internal.h"
 #include "NR_MAC_gNB/nr_mac_gNB.h"
 #include "NR_MAC_gNB/mac_proto.h"
+#include "NR_MAC_gNB/nr_sched_registries.h"
+#include "executables/softmodem-common.h"
 #include "common/5g_platform_types.h"
 #include "common/config/config_paramdesc.h"
 #include "common/config/config_userapi.h"
@@ -1732,6 +1734,37 @@ void RCconfig_nr_macrlc(configmodule_interface_t *cfg)
         ul_bler_options->harq_round_max = *gpd(params, np, MACRLC_UL_HARQ_ROUND_MAX)->u8ptr;
       RC.nrmac[j]->min_grant_prb = *gpd(params, np, MACRLC_MIN_GRANT_PRB)->u16ptr;
       RC.nrmac[j]->identity_pm = *gpd(params, np, MACRLC_IDENTITY_PM)->u8ptr;
+
+/* Set scheduler policies based on config */
+#define NR_SCHED_HOOK_LOOKUP(reg, fn_type, member, def_name)                   \
+      do {                                                                     \
+        const char *_name = *gpd(params, np, #reg "_policy")->strptr;          \
+        fn_type _fn = reg##_lookup(_name);                                     \
+        if (!_fn) {                                                            \
+          const char *_names[32];                                              \
+          int _n = reg##_list(_names, 32);                                     \
+          char _buf[512]; size_t _off = 0;                                     \
+          for (int _k = 0; _k < _n && _off < sizeof(_buf) - 1; _k++)           \
+            _off += snprintf(_buf + _off, sizeof(_buf) - _off,                 \
+                             "%s%s", _k ? ", " : "", _names[_k]);              \
+          AssertFatal(_fn != NULL,                                             \
+            "%s policy '%s' not registered (registered: %s)\n",                \
+            #reg, _name ? _name : "(null)", _buf);                             \
+        }                                                                      \
+        RC.nrmac[j]->member = _fn;                                             \
+        LOG_I(NR_MAC, "%s policy: %s\n", #reg, _name);                         \
+      } while (0);
+      NR_SCHED_HOOKS_LIST(NR_SCHED_HOOK_LOOKUP)
+#undef NR_SCHED_HOOK_LOOKUP
+      if (get_softmodem_params()->phy_test) {
+        nr_pp_impl_dl _pp_dl = pre_processor_dl_lookup("phytest");
+        nr_pp_impl_ul _pp_ul = pre_processor_ul_lookup("phytest");
+        AssertFatal(_pp_dl && _pp_ul,
+                    "phy_test: pre_processor_dl/ul 'phytest' variants not registered\n");
+        RC.nrmac[j]->pre_processor_dl = _pp_dl;
+        RC.nrmac[j]->pre_processor_ul = _pp_ul;
+        LOG_I(NR_MAC, "phy_test: pre_processor_{dl,ul} forced to phytest\n");
+      }
       // PRB Blacklist
       uint16_t prbbl[MAX_BWP_SIZE] = {0};
       int num_ulprbbl = get_prb_blacklist(prbbl);

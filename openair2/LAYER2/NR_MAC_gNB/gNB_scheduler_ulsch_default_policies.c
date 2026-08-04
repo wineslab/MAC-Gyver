@@ -11,6 +11,7 @@
  */
 
 #include "gNB_scheduler_ulsch_default_policies.h"
+#include "nr_sched_registries.h"
 #include "LAYER2/NR_MAC_gNB/mac_proto.h"
 #include "executables/softmodem-common.h"
 #include "common/utils/nr/nr_common.h"
@@ -30,6 +31,7 @@ void nr_ul_ri_tpmi_select_default(gNB_MAC_INST *mac, nr_ul_candidate_t *cands, i
     cand->sched_pusch.tpmi = sched_ctrl->srs_feedback.tpmi;
   }
 }
+SCHED_REGISTRY_ADD(ul_ri_tpmi_select, default, nr_ul_ri_tpmi_select_default);
 
 static NR_tda_info_t *get_new_tda_for_srs(gNB_MAC_INST *nrmac, const NR_tda_info_t *tda_info)
 {
@@ -128,6 +130,7 @@ int nr_ul_tda_select_default(gNB_MAC_INST *mac,
   }
   return n_valid;
 }
+SCHED_REGISTRY_ADD(ul_tda_select, default, nr_ul_tda_select_default);
 
 static int compare_ul_pf_ptrs(const void *a, const void *b)
 {
@@ -186,6 +189,7 @@ int nr_ul_beam_select_default(NR_beam_info_t *beam_info,
   }
   return n_valid;
 }
+SCHED_REGISTRY_ADD(ul_beam_select, default, nr_ul_beam_select_default);
 
 void nr_ul_mcs_select_default(const gNB_MAC_INST *mac, nr_ul_candidate_t *candidates, int n_candidates)
 {
@@ -214,6 +218,7 @@ void nr_ul_mcs_select_default(const gNB_MAC_INST *mac, nr_ul_candidate_t *candid
       cand->UE->UE_sched_ctrl.ul_bler_stats.mcs = mcs;
   }
 }
+SCHED_REGISTRY_ADD(ul_mcs_select, default, nr_ul_mcs_select_default);
 
 static int compare_ul_pf_rb_ptrs(const void *a, const void *b)
 {
@@ -318,3 +323,4 @@ int nr_ul_proportional_fair(const nr_ul_sched_params_t *params, nr_ul_candidate_
 
   return n_scheduled;
 }
+SCHED_REGISTRY_ADD(ul_rb_alloc, proportional_fair, nr_ul_proportional_fair);
