@@ -655,7 +655,10 @@ bool nr_dl_validate_cce_pucch(const nr_dl_sched_params_t *params, nr_dl_candidat
   if (!get_FeedbackDisabled(UE->sc_info.downlinkHARQ_FeedbackDisabled_r17, harq_pid)) {
     NR_UE_UL_BWP_t *ul_bwp = &UE->current_UL_BWP;
     int r_pucch = nr_get_pucch_resource(sched_ctrl->coreset, ul_bwp->pucch_Config, CCEIndex);
-    pucch_alloc = nr_acknack_scheduling(params->mac, UE, params->frame, params->slot, UE->UE_beam_index, r_pucch, 0);
+    /* Use format 1_0 K1 table when scheduling in CORESET 0 (controlResourceSetId==0),
+     * since the DCI format will be 1_0 regardless of the UE's configured dci_format */
+    int is_common = (sched_ctrl->coreset->controlResourceSetId == 0) ? 1 : 0;
+    pucch_alloc = nr_acknack_scheduling(params->mac, UE, params->frame, params->slot, UE->UE_beam_index, r_pucch, is_common);
     if (pucch_alloc < 0) {
       LOG_D(NR_MAC, "[UE %04x][%4d.%2d] could not find PUCCH for DL DCI\n", UE->rnti, params->frame, params->slot);
       return false;
