@@ -69,8 +69,11 @@
 /* Defs */
 #define MAX_NUM_BWP 5
 #define MAX_NUM_CORESET 12
-/*!\brief Maximum number of random access process */
-#define NR_NB_RA_PROC_MAX 4
+/*!\brief Maximum number of random access process.
+ * Sized to MAX_MOBILES_PER_GNB so that multi-UE bursts (macemu attach at scale,
+ * or post-handover bursts on a real cell) don't hit "no free RA process" after
+ * just 4 concurrent RAs.  Cost is one extra UE-pointer slot per RA cap unit. */
+#define NR_NB_RA_PROC_MAX MAX_MOBILES_PER_GNB
 #define MAX_NUM_OF_SSB 64
 #define MAX_NUM_NR_PRACH_PREAMBLES 64
 #define NR_MAX_SIB_LENGTH 2976 // 3GPP TS 38.331 section 5.2.1

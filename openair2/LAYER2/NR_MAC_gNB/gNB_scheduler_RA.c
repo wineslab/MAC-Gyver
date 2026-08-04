@@ -2157,8 +2157,12 @@ void nr_schedule_RA(module_id_t module_idP,
       if (ra->ra_state != nrRA_gNB_IDLE)
         LOG_D(NR_MAC, "UE %04x frame.slot %d.%d RA state: %d\n", UE->rnti, frameP, slotP, ra->ra_state);
 
-      // Check RA Contention Resolution timer (TODO check this procedure)
-      if (ra->ra_type == RA_4_STEP && ra->ra_state > nrRA_WAIT_Msg3) {
+      // Check RA Contention Resolution timer (TODO check this procedure).
+      // Decrement from nrRA_WAIT_Msg3 onwards: the timer is started in
+      // nr_generate_Msg2 just before transitioning to WAIT_Msg3, so if we
+      // gate on > WAIT_Msg3 entries stuck at WAIT_Msg3 (Msg3 never received)
+      // never expire and leak in access_ue_list.
+      if (ra->ra_type == RA_4_STEP && ra->ra_state >= nrRA_WAIT_Msg3) {
         ra->contention_resolution_timer--;
         if (ra->contention_resolution_timer == 0) {
           LOG_W(NR_MAC, "(%d.%d) RA Contention Resolution timer expired for UE 0x%04x, RA procedure failed...\n", frameP, slotP, UE->rnti);
