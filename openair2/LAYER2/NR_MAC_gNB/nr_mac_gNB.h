@@ -1156,6 +1156,26 @@ typedef struct {
 /// Observer invoked for each completed DL transmission.
 typedef void (*nr_dl_tx_observer_fn)(struct gNB_MAC_INST_s *mac, const nr_dl_tx_event_t *event);
 
+/// Observation emitted for a received UL grant before its HARQ state is
+/// advanced or released.  A decoded grant with user_bytes == 0 is an unused
+/// grant.
+typedef struct {
+  rnti_t rnti;
+  frame_t frame;
+  slot_t slot;
+  int8_t harq_pid;
+  uint8_t round;
+  bool crc_ok;
+  uint32_t tb_size;
+  uint32_t user_bytes;
+  uint32_t padding_bytes;
+  uint16_t rb_size;
+  uint8_t mcs;
+} nr_ul_grant_result_t;
+
+/// Observer invoked for each UL grant result.
+typedef void (*nr_ul_grant_result_observer_fn)(struct gNB_MAC_INST_s *mac, const nr_ul_grant_result_t *result);
+
 typedef struct f1_config_t {
   f1ap_setup_req_t *setup_req;
   f1ap_setup_resp_t *setup_resp;
@@ -1283,6 +1303,8 @@ typedef struct gNB_MAC_INST_s {
   /// Attached scheduler observers (passive taps, invoked in configured order).
   nr_dl_tx_observer_fn dl_tx_observers[NR_SCHED_MAX_OBSERVERS];
   int n_dl_tx_observers;
+  nr_ul_grant_result_observer_fn ul_grant_result_observers[NR_SCHED_MAX_OBSERVERS];
+  int n_ul_grant_result_observers;
 
   /// Optional state persistence for scheduling policies.
   void *sched_stateful_data;

@@ -72,6 +72,7 @@
 #define MACRLC_UL_RI_TPMI_SELECT_POLICY      "ul_ri_tpmi_select_policy"
 #define MACRLC_PRE_PROCESSOR_UL_POLICY       "pre_processor_ul_policy"
 #define MACRLC_DL_TX_OBSERVERS               "dl_tx_observers"
+#define MACRLC_UL_GRANT_RESULT_OBSERVERS     "ul_grant_result_observers"
 
 #define HLP_MACRLC_UL_PRBBLACK "SNR threshold to decide whether a PRB will be blacklisted or not"
 #define HLP_MACRLC_DL_BLER_UP "Upper threshold of BLER to decrease DL MCS"
@@ -158,6 +159,7 @@
   {MACRLC_UL_RI_TPMI_SELECT_POLICY,    HLP_SCHED_POLICY, 0, .strptr=NULL, .defstrval="default",           TYPE_STRING, 0}, \
   {MACRLC_PRE_PROCESSOR_UL_POLICY,     HLP_SCHED_POLICY, 0, .strptr=NULL, .defstrval="default",           TYPE_STRING, 0}, \
   {MACRLC_DL_TX_OBSERVERS,             HLP_SCHED_OBSERVERS, 0, .strlistptr=NULL, .defstrlistval=NULL,  TYPE_STRINGLIST, 0}, \
+  {MACRLC_UL_GRANT_RESULT_OBSERVERS,   HLP_SCHED_OBSERVERS, 0, .strlistptr=NULL, .defstrlistval=NULL,  TYPE_STRINGLIST, 0}, \
   {MACRLC_SPATIAL_STREAM_IDX,          HLP_MACRLC_SPATIAL_STREAM_INDEX, \
                                                                                0, .uptr=NULL,   .defintarrayval=0,          TYPE_INTARRAY,0}, \
 }
@@ -220,6 +222,7 @@
   { .s5 = { NULL } }, /* UL RI/TPMI select policy */ \
   { .s5 = { NULL } }, /* UL pre-processor policy */ \
   { .s5 = { NULL } }, /* DL transmission observers */ \
+  { .s5 = { NULL } }, /* UL grant-result observers */ \
   { .s2 = { NULL } }, /* Spatial stream index */ \
 }
 

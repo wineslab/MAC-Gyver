@@ -65,8 +65,9 @@
  *   fn_type  : function-pointer typedef from nr_mac_gNB.h.
  *   member   : array field on gNB_MAC_INST (count in n_<member>). */
 #define NR_SCHED_OBSERVERS_LIST(PER_OBS)                                                 \
-  /*      reg_name        fn_type               member (array) */                        \
-  PER_OBS ( dl_tx_observer, nr_dl_tx_observer_fn, dl_tx_observers )
+  /*      reg_name                  fn_type                         member (array) */    \
+  PER_OBS ( dl_tx_observer,           nr_dl_tx_observer_fn,           dl_tx_observers )    \
+  PER_OBS ( ul_grant_result_observer, nr_ul_grant_result_observer_fn, ul_grant_result_observers )
 
 /* Expand both lists to one SCHED_REGISTRY_DECLARE per row. */
 #define NR_SCHED_HOOK_DECLARE(reg, fn_type, member, def_name) \

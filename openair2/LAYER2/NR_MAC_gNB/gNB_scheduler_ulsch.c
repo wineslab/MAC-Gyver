@@ -18,6 +18,14 @@
 //#define SRS_IND_DEBUG
 #define MAX_NUM_DATA_IND 1024
 
+/* Per-PDU byte accounting filled by nr_process_mac_pdu and reported to the
+ * ul_grant_result_observer dApp hook (user vs padding bytes of a decoded
+ * UL transport block). */
+typedef struct {
+  uint32_t user_bytes;
+  uint32_t padding_bytes;
+} nr_ul_pdu_summary_t;
+
 /* \brief Get the number of UL TDAs that could be used in slot, reachable
  * via specific k2. The output parameter first_idx is a pointer to the first
  * suitable TDA, and the function returns the number of suitable TDAs, or 0. */
@@ -383,9 +391,12 @@ static int nr_process_mac_pdu(instance_t module_idP,
                               slot_t slot,
                               uint8_t *pduP,
                               uint32_t pdu_len,
-                              const int8_t harq_pid)
+                              const int8_t harq_pid,
+                              nr_ul_pdu_summary_t *summary)
 {
   int sdus = 0;
+  if (summary)
+    *summary = (nr_ul_pdu_summary_t){0};
   NR_UE_UL_BWP_t *ul_bwp = &UE->current_UL_BWP;
   NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
 
@@ -478,6 +489,8 @@ static int nr_process_mac_pdu(instance_t module_idP,
         } else {
           LOG_E(NR_MAC, "prepare_initial_ul_rrc_message() returned false, cannot forward CCCH message\n");
         }
+        if (summary)
+          summary->user_bytes += mac_len;
         break;
 
       case UL_SCH_LCID_SRB1:
@@ -499,6 +512,8 @@ static int nr_process_mac_pdu(instance_t module_idP,
 
           UE->mac_stats.ul.total_sdu_bytes += mac_len;
           UE->mac_stats.ul.lc_bytes[lcid] += mac_len;
+          if (summary)
+            summary->user_bytes += mac_len;
         }
         T(T_GNB_MAC_LCID_UL, T_INT(UE->rnti), T_INT(frameP), T_INT(slot), T_INT(lcid), T_INT(mac_len * 8));
         break;
@@ -525,6 +540,8 @@ static int nr_process_mac_pdu(instance_t module_idP,
           DevAssert(num_data_ind < MAX_NUM_DATA_IND);
 
           sdus += 1;
+          if (summary)
+            summary->user_bytes += mac_len;
           /* Updated estimated buffer when receiving data */
           if (sched_ctrl->estimated_ul_buffer >= mac_len)
             sched_ctrl->estimated_ul_buffer -= mac_len;
@@ -591,6 +608,8 @@ static int nr_process_mac_pdu(instance_t module_idP,
         // 38.321 Sec 6.1.5: "Presence and length of padding is implicit based
         // on TB size, size of MAC subPDU(s)."
         mac_len = pdu_len - mac_subheader_len; // will make pdu_len go to 0
+        if (summary)
+          summary->padding_bytes = pdu_len;
         break;
 
       default:
@@ -869,7 +888,7 @@ static void nr_rx_ra_sdu(const module_id_t mod_id,
 
     // Decode the entire MAC PDU
     // It may have multiple MAC subPDUs, for example, a MAC subPDU with LCID 1 caring a RRCReestablishmentComplete
-    nr_process_mac_pdu(mod_id, old_UE, frame, slot, sdu, sdu_len, harq_pid);
+    nr_process_mac_pdu(mod_id, old_UE, frame, slot, sdu, sdu_len, harq_pid, NULL);
     return;
   }
 
@@ -882,7 +901,7 @@ static void nr_rx_ra_sdu(const module_id_t mod_id,
   memcpy(ra->cont_res_id, &sdu[1], sizeof(uint8_t) * 6);
 
   // Decode MAC PDU
-  nr_process_mac_pdu(mod_id, UE, frame, slot, sdu, sdu_len, harq_pid);
+  nr_process_mac_pdu(mod_id, UE, frame, slot, sdu, sdu_len, harq_pid, NULL);
 
   LOG_I(NR_MAC,
         "Activating scheduling %s for TC_RNTI 0x%04x (state %s)\n",
@@ -973,6 +992,7 @@ static void _nr_rx_sdu(const module_id_t gnb_mod_idP,
 
 #endif
 
+    nr_ul_pdu_summary_t pdu_summary = {0};
     if (sduP != NULL) {
       LOG_D(NR_MAC, "Received PDU at MAC gNB \n");
       UE->UE_sched_ctrl.pusch_consecutive_dtx_cnt = 0;
@@ -980,7 +1000,7 @@ static void _nr_rx_sdu(const module_id_t gnb_mod_idP,
       if (UE_scheduling_control->sched_ul_bytes < 0)
         UE_scheduling_control->sched_ul_bytes = 0;
 
-      nr_process_mac_pdu(gnb_mod_idP, UE, frameP, slotP, sduP, sdu_lenP, harq_pid);
+      nr_process_mac_pdu(gnb_mod_idP, UE, frameP, slotP, sduP, sdu_lenP, harq_pid, &pdu_summary);
     } else {
       if (ul_cqi == 0xff || ul_cqi <= 128) {
         UE->UE_sched_ctrl.pusch_consecutive_dtx_cnt++;
@@ -997,6 +1017,24 @@ static void _nr_rx_sdu(const module_id_t gnb_mod_idP,
               UE->UE_sched_ctrl.pusch_consecutive_dtx_cnt);
         nr_mac_trigger_ul_failure(&UE->UE_sched_ctrl, UE->current_UL_BWP.scs);
       }
+    }
+    NR_UE_ul_harq_t *harq = &UE_scheduling_control->ul_harq_processes[harq_pid];
+    {
+      const nr_ul_grant_result_t result = {
+          .rnti = UE->rnti,
+          .frame = frameP,
+          .slot = slotP,
+          .harq_pid = harq_pid,
+          .round = harq->round,
+          .crc_ok = sduP != NULL,
+          .tb_size = harq->sched_pusch.tb_size,
+          .user_bytes = pdu_summary.user_bytes,
+          .padding_bytes = pdu_summary.padding_bytes,
+          .rb_size = harq->sched_pusch.rbSize,
+          .mcs = harq->sched_pusch.mcs,
+      };
+      for (int oi = 0; oi < gNB_mac->n_ul_grant_result_observers; oi++)
+        gNB_mac->ul_grant_result_observers[oi](gNB_mac, &result);
     }
     handle_nr_ul_harq(gNB_mac, UE, current_rnti, harq_pid, sduP == NULL);
   } else { 
