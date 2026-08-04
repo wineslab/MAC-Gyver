@@ -648,6 +648,7 @@ static void finish_nr_ul_harq(NR_UE_sched_ctrl_t *sched_ctrl, int harq_pid)
 
   harq->ndi ^= 1;
   harq->round = 0;
+  harq->requested_by_dapp = false;
 
   add_tail_nr_list(&sched_ctrl->available_ul_harq, harq_pid);
 }
@@ -1032,6 +1033,7 @@ static void _nr_rx_sdu(const module_id_t gnb_mod_idP,
           .padding_bytes = pdu_summary.padding_bytes,
           .rb_size = harq->sched_pusch.rbSize,
           .mcs = harq->sched_pusch.mcs,
+          .requested_by_dapp = harq->requested_by_dapp,
       };
       for (int oi = 0; oi < gNB_mac->n_ul_grant_result_observers; oi++)
         gNB_mac->ul_grant_result_observers[oi](gNB_mac, &result);
@@ -1885,6 +1887,7 @@ static int apply_ul_new_transmission(gNB_MAC_INST *nrmac,
                   >> 3;
 
   post_process_ulsch(nrmac, pp_pusch, UE, &sched, cand->sched_srs);
+  UE->UE_sched_ctrl.ul_harq_processes[sched.ul_harq_pid].requested_by_dapp = cand->requested_by_dapp;
 
   for (int rb = 0; rb < sched.rbSize; rb++)
     rballoc_mask[sched.rbStart + bi.bwpStart + rb] |= slbitmap;
@@ -2469,6 +2472,7 @@ static int collect_ul_candidates(gNB_MAC_INST *mac,
       cand.is_retx = true;
       cand.retx_harq_pid = ul_harq_pid;
       cand.retx_rbSize = retInfo->rbSize;
+      cand.requested_by_dapp = sched_ctrl->ul_harq_processes[ul_harq_pid].requested_by_dapp;
       cand.current_mcs = retInfo->mcs;
       cand.bler = sched_ctrl->ul_bler_stats.bler;
       candidates[numUE++] = cand;
@@ -2481,12 +2485,26 @@ static int collect_ul_candidates(gNB_MAC_INST *mac,
       continue;
     }
 
+    if (nr_timer_is_active(&sched_ctrl->transm_interrupt))
+      continue;
+
     const int B = max(0, sched_ctrl->estimated_ul_buffer - sched_ctrl->sched_ul_bytes);
     const bool do_sched =
         nr_UE_is_to_be_scheduled(&mac->frame_structure, UE, sched_frame, sched_slot, mac->ulsch_max_frame_inactivity);
 
+    const bool normally_required = B > 0 || do_sched;
+    const nr_ul_candidate_context_t dapp_context = {
+        .UE = UE,
+        .rnti = UE->rnti,
+        .frame = sched_frame,
+        .slot = sched_slot,
+        .pending_bytes = B,
+        .normally_required = normally_required,
+    };
+    const bool requested_by_dapp = mac->ul_candidate_request(mac, &dapp_context);
+
     LOG_D(NR_MAC, "collect_ul_candidates: do_sched UE %04x => %s\n", UE->rnti, do_sched ? "yes" : "no");
-    if ((B == 0 && !do_sched) || nr_timer_is_active(&sched_ctrl->transm_interrupt))
+    if (!normally_required && !requested_by_dapp)
       continue;
 
     /* Update BLER stats; MCS adaptation is done by ul_mcs_select pipeline stage */
@@ -2495,9 +2513,9 @@ static int collect_ul_candidates(gNB_MAC_INST *mac,
     bool bler_updated = update_bler_stats(&mac->ul_bler, stats, &sched_ctrl->ul_bler_stats, frame);
 
     cand.is_retx = false;
-    cand.sched_srs = verify_aperiodic_srs(mac, sched_slot, k2, &sched_ctrl->aperiodic_srs_trigger, current_BWP);
     cand.retx_harq_pid = -1;
     cand.sched_inactive = (B == 0 && do_sched);
+    cand.requested_by_dapp = requested_by_dapp;
     cand.pending_bytes = B;
     cand.bler = sched_ctrl->ul_bler_stats.bler;
     cand.bler_updated = bler_updated;

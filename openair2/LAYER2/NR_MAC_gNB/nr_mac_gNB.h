@@ -598,6 +598,10 @@ typedef struct NR_UE_ul_harq {
   uint8_t round;
   uint16_t feedback_slot;
 
+  /// The dApp independently requested the candidate that produced this grant.
+  /// Kept across retransmissions so the eventual UL result can be attributed.
+  bool requested_by_dapp;
+
   /// sched_pusch keeps information on MCS etc used for the initial transmission
   NR_sched_pusch_t sched_pusch;
 } NR_UE_ul_harq_t;
@@ -1036,6 +1040,9 @@ struct nr_ul_candidate {
   int8_t retx_harq_pid;
   int retx_rbSize;
   bool sched_inactive;
+  /// True when the configured dApp requested this candidate, including when
+  /// ordinary OAI eligibility independently requested it as well.
+  bool requested_by_dapp;
   int sched_srs;
   uint32_t pending_bytes;
   float avg_throughput;
@@ -1126,13 +1133,17 @@ typedef void (*nr_ul_mcs_select_fn)(const gNB_MAC_INST *mac, nr_ul_candidate_t *
 typedef int (*nr_ul_rb_alloc_fn)(const nr_ul_sched_params_t *params, nr_ul_candidate_t *candidates, int n_candidates);
 
 /* ────────────────────────────────────────────────────────────────────────
- * Scheduler observers (dApp taps)
+ * Scheduler observers (dApp taps) & candidate-request hook
  *
- * Passive taps on the scheduler pipeline: observers are notified of
- * scheduler events but take no scheduling decision.  Unlike policy hooks
- * (one active implementation each), any number of observers can be
+ * Observers are passive taps on the scheduler pipeline: they are notified
+ * of scheduler events but take no scheduling decision.  Unlike policy
+ * hooks (one active implementation each), any number of observers can be
  * attached to an observer point: the YAML field is a list of registered
  * names, and every attached observer is invoked in configured order.
+ *
+ * The candidate-request hook at the end of this section is NOT an
+ * observer: it is an ordinary policy hook (one active implementation,
+ * "none" default) that may add UEs to the UL candidate set.
  * ──────────────────────────────────────────────────────────────────────── */
 
 /// Upper bound of attached observers per observer point.
@@ -1158,7 +1169,7 @@ typedef void (*nr_dl_tx_observer_fn)(struct gNB_MAC_INST_s *mac, const nr_dl_tx_
 
 /// Observation emitted for a received UL grant before its HARQ state is
 /// advanced or released.  A decoded grant with user_bytes == 0 is an unused
-/// grant.
+/// grant; requested_by_dapp identifies whether the dApp requested it.
 typedef struct {
   rnti_t rnti;
   frame_t frame;
@@ -1171,10 +1182,28 @@ typedef struct {
   uint32_t padding_bytes;
   uint16_t rb_size;
   uint8_t mcs;
+  bool requested_by_dapp;
 } nr_ul_grant_result_t;
 
 /// Observer invoked for each UL grant result.
 typedef void (*nr_ul_grant_result_observer_fn)(struct gNB_MAC_INST_s *mac, const nr_ul_grant_result_t *result);
+
+/// Context presented to a dApp while collecting a possible new-transmission
+/// UL candidate.  The dApp may add the UE to the candidate set, but cannot
+/// reject a candidate required by the ordinary scheduler logic.
+typedef struct {
+  NR_UE_info_t *UE;
+  rnti_t rnti;
+  frame_t frame; ///< target PUSCH frame
+  slot_t slot; ///< target PUSCH slot
+  uint32_t pending_bytes;
+  bool normally_required;
+} nr_ul_candidate_context_t;
+
+/// Candidate-set policy invoked once for every structurally eligible
+/// new-transmission UE.  Returning true independently requests the candidate;
+/// it cannot reject a candidate required by ordinary OAI logic.
+typedef bool (*nr_ul_candidate_request_fn)(struct gNB_MAC_INST_s *mac, const nr_ul_candidate_context_t *context);
 
 typedef struct f1_config_t {
   f1ap_setup_req_t *setup_req;
@@ -1299,6 +1328,9 @@ typedef struct gNB_MAC_INST_s {
   nr_ul_beam_select_fn ul_beam_select;
   nr_ul_mcs_select_fn ul_mcs_select;
   nr_ul_rb_alloc_fn ul_rb_alloc;
+
+  /// Candidate-request dApp hook (selected like every other policy hook).
+  nr_ul_candidate_request_fn ul_candidate_request;
 
   /// Attached scheduler observers (passive taps, invoked in configured order).
   nr_dl_tx_observer_fn dl_tx_observers[NR_SCHED_MAX_OBSERVERS];

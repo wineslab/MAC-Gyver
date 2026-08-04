@@ -17,3 +17,11 @@ NR_SCHED_HOOKS_LIST(NR_SCHED_HOOK_DEFINE)
   SCHED_REGISTRY_DEFINE(reg, fn_type);
 NR_SCHED_OBSERVERS_LIST(NR_SCHED_OBSERVER_DEFINE)
 #undef NR_SCHED_OBSERVER_DEFINE
+
+static bool no_ul_candidate_request(gNB_MAC_INST *mac, const nr_ul_candidate_context_t *context)
+{
+  (void)mac;
+  (void)context;
+  return false;
+}
+SCHED_REGISTRY_ADD(ul_candidate_request, none, no_ul_candidate_request);
