@@ -1320,6 +1320,7 @@ add_library(L2_LTE_NR
 # the policy functions directly.  Drop a new file in here to add a policy.
 add_library(nr_dl_policies STATIC
   ${NR_GNB_MAC_DIR}/gNB_scheduler_dlsch_default_policies.c
+  ${NR_GNB_MAC_DIR}/gNB_scheduler_dlsch_cqi_seeded_policies.c
   ${NR_GNB_MAC_DIR}/gNB_scheduler_ulsch_default_policies.c
   ${NR_GNB_MAC_DIR}/gNB_scheduler_ulsch_snr_seeded_policies.c
 )
