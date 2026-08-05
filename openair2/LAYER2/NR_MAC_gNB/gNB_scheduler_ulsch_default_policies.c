@@ -33,6 +33,53 @@ void nr_ul_ri_tpmi_select_default(gNB_MAC_INST *mac, nr_ul_candidate_t *cands, i
 }
 SCHED_REGISTRY_ADD(ul_ri_tpmi_select, default, nr_ul_ri_tpmi_select_default);
 
+/* Default aperiodic-SRS trigger: per-UE periodic timer (MACRLC yaml
+ * aperiodic_srs_period_slots).  A candidate sounds when aperiodic SRS is
+ * configured, the DCI format carries an SRS-request field (0_1), the target
+ * slot is a full UL slot, its timer has expired, and an aperiodic resource
+ * set matches the PUSCH k2; the timer restarts when the sounding is actually
+ * dispatched (nr_schedule_aperiodic_srs). */
+int nr_aperiodic_srs_trigger_default(gNB_MAC_INST *mac,
+                                     nr_ul_candidate_t *candidates,
+                                     int n_cand,
+                                     frame_t sched_frame,
+                                     slot_t sched_slot,
+                                     int k2)
+{
+  (void)sched_frame;
+  if (mac->radio_config.do_SRS != APERIODIC_SRS)
+    return 0;
+  const frame_structure_t *fs = &mac->frame_structure;
+  const tdd_bitmap_t *bm = &fs->period_cfg.tdd_slot_bitmap[sched_slot % fs->numb_slots_period];
+  /* we schedule SRS only in full slots */
+  if (bm->slot_type == TDD_NR_MIXED_SLOT)
+    return 0;
+
+  int n = 0;
+  FOR_EACH_CANDIDATE(cand, candidates, n_cand)
+  {
+    NR_UE_UL_BWP_t *bwp = &cand->UE->current_UL_BWP;
+    if (bwp->dci_format == NR_UL_DCI_FORMAT_0_0 || !bwp->srs_Config)
+      continue;
+    if (!nr_timer_expired(&cand->UE->UE_sched_ctrl.aperiodic_srs_trigger))
+      continue;
+    const NR_SRS_Config_t *srs_config = bwp->srs_Config;
+    for (int rs = 0; rs < srs_config->srs_ResourceSetToAddModList->list.count; rs++) {
+      const NR_SRS_ResourceSet_t *rsset = srs_config->srs_ResourceSetToAddModList->list.array[rs];
+      if (rsset->resourceType.present != NR_SRS_ResourceSet__resourceType_PR_aperiodic)
+        continue;
+      const struct NR_SRS_ResourceSet__resourceType__aperiodic *ap = rsset->resourceType.choice.aperiodic;
+      if ((ap->slotOffset ? *ap->slotOffset : 0) != k2)
+        continue;
+      cand->sched_srs = ap->aperiodicSRS_ResourceTrigger;
+      n++;
+      break;
+    }
+  }
+  return n;
+}
+SCHED_REGISTRY_ADD(aperiodic_srs_trigger, default, nr_aperiodic_srs_trigger_default);
+
 static NR_tda_info_t *get_new_tda_for_srs(gNB_MAC_INST *nrmac, const NR_tda_info_t *tda_info)
 {
   // by current design, the next TDA would be the one for SRS with one less symbol

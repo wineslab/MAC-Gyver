@@ -1730,35 +1730,6 @@ void update_ul_ue_R_Qm(int mcs, int mcs_table, const NR_PUSCH_Config_t *pusch_Co
   }
 }
 
-static int verify_aperiodic_srs(gNB_MAC_INST *nrmac, int slot, int k2, NR_timer_t *aperiodic_srs, NR_UE_UL_BWP_t *current_BWP)
-{
-  if (nrmac->radio_config.do_SRS != APERIODIC_SRS || current_BWP->dci_format == NR_UL_DCI_FORMAT_0_0 || !current_BWP->srs_Config)
-    return 0;
-
-  const frame_structure_t *fs = &nrmac->frame_structure;
-  const int slot_period = slot % fs->numb_slots_period;
-  const tdd_bitmap_t *bm = &fs->period_cfg.tdd_slot_bitmap[slot_period];
-  // we schedule SRS only in full slots
-  if (bm->slot_type == TDD_NR_MIXED_SLOT)
-    return 0;
-
-  // finally we check if the aperiodic SRS timer has expired
-  if (nr_timer_expired(aperiodic_srs)) {
-    NR_SRS_Config_t *srs_config = current_BWP->srs_Config;
-    for(int rs = 0; rs < srs_config->srs_ResourceSetToAddModList->list.count; rs++) {
-      // Find periodic resource set
-      NR_SRS_ResourceSet_t *srs_resource_set = srs_config->srs_ResourceSetToAddModList->list.array[rs];
-      if (srs_resource_set->resourceType.present == NR_SRS_ResourceSet__resourceType_PR_aperiodic) {
-        struct NR_SRS_ResourceSet__resourceType__aperiodic *aperiodic = srs_resource_set->resourceType.choice.aperiodic;
-        int offset = aperiodic->slotOffset ? *aperiodic->slotOffset : 0;
-        if (offset == k2)
-          return aperiodic->aperiodicSRS_ResourceTrigger;
-      }
-    }
-  }
-  return 0;
-}
-
 /* Check retx feasibility against a new TDA.
  * Refits rbSize via nr_find_nb_rb so the new TDA preserves TBS.
  * Returns the new rbSize needed (>0), or 0 if infeasible. */
@@ -2581,6 +2552,11 @@ static int collect_ul_candidates(gNB_MAC_INST *mac,
 
     candidates[numUE++] = cand;
   }
+
+  /* Aperiodic-SRS trigger pass: mark which candidates sound in the target
+   * slot (cand->sched_srs).  TDA selection then steers triggered UEs to the
+   * SRS-compatible TDA and dispatch rides the trigger on the UL-grant DCI. */
+  mac->aperiodic_srs_trigger(mac, candidates, numUE, sched_frame, sched_slot, k2);
 
   return numUE;
 }

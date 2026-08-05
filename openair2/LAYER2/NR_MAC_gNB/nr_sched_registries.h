@@ -53,6 +53,7 @@
   PER_HOOK ( ul_beam_select,    nr_ul_beam_select_fn,     ul_beam_select,    "default"           ) \
   PER_HOOK ( ul_tda_select,     nr_ul_tda_select_fn,      ul_tda_select,     "default"           ) \
   PER_HOOK ( ul_ri_tpmi_select, nr_ul_ri_tpmi_select_fn,  ul_ri_tpmi_select, "default"           ) \
+  PER_HOOK ( aperiodic_srs_trigger, nr_aperiodic_srs_trigger_fn, aperiodic_srs_trigger, "default" ) \
   PER_HOOK ( pre_processor_ul,  nr_pp_impl_ul,            pre_processor_ul,  "default"           ) \
   PER_HOOK ( ul_candidate_request, nr_ul_candidate_request_fn, ul_candidate_request, "none"       )
 

@@ -1147,6 +1147,18 @@ typedef void (*nr_ul_mcs_select_fn)(const gNB_MAC_INST *mac, nr_ul_candidate_t *
 /// Sets candidate->scheduled = true for each accepted UE; returns the count.
 typedef int (*nr_ul_rb_alloc_fn)(const nr_ul_sched_params_t *params, nr_ul_candidate_t *candidates, int n_candidates);
 
+/// Aperiodic-SRS trigger decision, run over the UL candidate array at the end
+/// of candidate collection.  For each candidate that shall sound in the target
+/// slot, sets cand->sched_srs to the aperiodicSRS_ResourceTrigger of the
+/// matching (k2-aligned) aperiodic resource set; leaves it 0 otherwise.
+/// Returns the number of candidates triggered.
+typedef int (*nr_aperiodic_srs_trigger_fn)(gNB_MAC_INST *mac,
+                                           nr_ul_candidate_t *candidates,
+                                           int n_cand,
+                                           frame_t sched_frame,
+                                           slot_t sched_slot,
+                                           int k2);
+
 /* ────────────────────────────────────────────────────────────────────────
  * Scheduler observers (dApp taps) & candidate-request hook
  *
@@ -1340,6 +1352,7 @@ typedef struct gNB_MAC_INST_s {
   /// UL RI/TPMI + TDA selection + beam selection + MCS selection + RB allocation
   nr_ul_ri_tpmi_select_fn ul_ri_tpmi_select;
   nr_ul_tda_select_fn ul_tda_select;
+  nr_aperiodic_srs_trigger_fn aperiodic_srs_trigger;
   nr_ul_beam_select_fn ul_beam_select;
   nr_ul_mcs_select_fn ul_mcs_select;
   nr_ul_rb_alloc_fn ul_rb_alloc;
