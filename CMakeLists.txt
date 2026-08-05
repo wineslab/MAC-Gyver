@@ -1326,6 +1326,7 @@ add_library(nr_dl_policies STATIC
   ${NR_GNB_MAC_DIR}/gNB_scheduler_ulsch_default_policies.c
   ${NR_GNB_MAC_DIR}/gNB_scheduler_ulsch_snr_seeded_policies.c
   ${NR_GNB_MAC_DIR}/gNB_scheduler_ulsch_freqsel_policies.c
+  ${NR_GNB_MAC_DIR}/gNB_scheduler_auguste.c
 )
 target_link_libraries(nr_dl_policies PRIVATE asn1_nr_rrc_hdrs asn1_lte_rrc_hdrs)
 
