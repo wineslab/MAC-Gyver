@@ -944,6 +944,11 @@ struct nr_dl_candidate {
   int csi_pm_index; ///< PM index derived from UE-reported PMI + antenna config
   const int16_t *beam_rsrp; ///< per-SSB L1-RSRP; points into NR_UE_info_t::beam_rsrp. INT16_MIN = no data
   const int16_t *beam_sinr; ///< per-SSB L1-SINR×10; same indexing. INT16_MIN = no data
+  /// Per-RB channel energy from SRS (points into srs_feedback.rb_channel_energy).
+  /// NULL if no SRS channel estimate available. Length = srs_num_rbs.
+  const float *srs_rb_energy;
+  uint16_t srs_start_rb; ///< absolute starting RB of SRS bandwidth
+  uint16_t srs_num_rbs;  ///< number of RBs covered by SRS estimate
 
   /* ── gNB decisions (written by the named pipeline stage) ───────────────── */
   /* Use NR_sched_pdsch_t for fields shared with HARQ/dispatch (mcs, rbStart,
@@ -1071,6 +1076,16 @@ struct nr_ul_candidate {
   uint16_t cqi; ///< wideband CQI (from CSI report)
   const int16_t *beam_rsrp; ///< per-SSB L1-RSRP; points into NR_UE_info_t::beam_rsrp. INT16_MIN = no data.
   const int16_t *beam_sinr; ///< per-SSB L1-SINR×10; same indexing. INT16_MIN = no data.
+  const float *srs_rb_energy; ///< per-RB |H|² from SRS (NULL if unavailable), length = srs_num_rbs
+  uint16_t srs_start_rb;
+  uint16_t srs_num_rbs;
+  /* Raw per-RB SRS H[rb][gnb_ant][ue_port] (relative scale only — FAPI
+   * reports are max-scaled).  NULL if unavailable.  Enables post-MMSE
+   * per-layer SINR shapes for rate-weighted allocation. */
+  const int16_t (*srs_rb_h_re)[2][2];
+  const int16_t (*srs_rb_h_im)[2][2];
+  uint8_t srs_h_ng; ///< gNB antenna dim filled (<=2)
+  uint8_t srs_h_nu; ///< UE port dim filled (<=2)
 
   /* ── gNB decisions (written by the named pipeline stage) ───────────────── */
   /* Use NR_sched_pusch_t for fields shared with HARQ/dispatch (mcs, rbStart,

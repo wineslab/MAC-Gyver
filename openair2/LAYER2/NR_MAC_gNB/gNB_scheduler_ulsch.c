@@ -11,6 +11,7 @@
 #include "executables/softmodem-common.h"
 #include "common/utils/nr/nr_common.h"
 #include "nr_sched_registries.h"
+#include "nr_srs_channel_extract.h"
 #include "utils.h"
 #include <openair2/UTIL/OPT/opt.h>
 #include "LAYER2/nr_rlc/nr_rlc_oai_api.h"
@@ -1498,13 +1499,37 @@ static int nr_srs_tpmi_estimation(const NR_PUSCH_Config_t *pusch_Config,
   return tpmi_sel;
 }
 
+/* Compute absolute starting RB of SRS bandwidth from UE's RRC config.
+ * Matches OAI PHY convention (n_shift/n_RRC naming swapped vs 3GPP TS 38.211,
+ * see comment in macemu_gnb.c for details). */
+static uint16_t nr_srs_start_rb(const NR_UE_info_t *UE, const NR_SRS_Resource_t *srs_resource)
+{
+  uint16_t bwp_start = UE->current_UL_BWP.BWPStart;
+  uint8_t C_SRS = srs_resource->freqHopping.c_SRS;
+  uint8_t B_SRS = srs_resource->freqHopping.b_SRS;
+  /* OAI convention: frequency_position → n_shift (k_0_bar base),
+   *                 frequency_shift   → n_RRC   (n_b formula) */
+  uint16_t freq_position = srs_resource->freqDomainPosition;
+  uint16_t freq_shift = srs_resource->freqDomainShift;
+  uint16_t m_SRS_b = get_m_srs(C_SRS, B_SRS);
+  uint16_t sum_n_b = 0;
+  for (int b = 0; b <= B_SRS; b++) {
+    uint16_t m_b = get_m_srs(C_SRS, b);
+    uint16_t N_b = get_N_b_srs(C_SRS, b);
+    if (N_b > 1)
+      sum_n_b += (4 * freq_shift / m_b) % N_b;
+  }
+  return bwp_start + freq_position + m_SRS_b * sum_n_b;
+}
+
 void handle_nr_srs_measurements(const module_id_t module_id,
                                 const frame_t frame,
                                 const slot_t slot,
                                 nfapi_nr_srs_indication_pdu_t *srs_ind)
 {
   gNB_MAC_INST *nrmac = RC.nrmac[module_id];
-  LOG_D(NR_MAC, "(%d.%d) Received SRS indication for UE %04x\n", frame, slot, srs_ind->rnti);
+  LOG_D(NR_MAC, "(%d.%d) Received SRS indication for UE %04x report_type=%d srs_usage=%d tlv_len=%d\n",
+        frame, slot, srs_ind->rnti, srs_ind->report_type, srs_ind->srs_usage, srs_ind->report_tlv.length);
   if (srs_ind->report_type == 0) {
     //SCF 222.10.04 Table 3-129 Report type = 0 means a null report, we can skip unpacking it
     return;
@@ -1636,6 +1661,16 @@ void handle_nr_srs_measurements(const module_id_t module_id,
       stop_meas(&nr_mac->nr_srs_tpmi_computation_timer);
 
       sprintf(stats->srs_stats, "UL-RI %d, TPMI %d", sched_ctrl->srs_feedback.ul_ri + 1, sched_ctrl->srs_feedback.tpmi);
+
+      /* Extract per-RB |H|². */
+      NR_SRS_Config_t *srs_config = current_BWP->srs_Config;
+      if (srs_config && srs_config->srs_ResourceToAddModList && srs_config->srs_ResourceToAddModList->list.count > 0) {
+        NR_SRS_Resource_t *srs_res = srs_config->srs_ResourceToAddModList->list.array[0];
+        uint16_t start_rb = nr_srs_start_rb(UE, srs_res);
+        nr_srs_extract_rb_channel_energy(&sched_ctrl->srs_feedback, &nr_srs_channel_iq_matrix, start_rb);
+        LOG_D(NR_MAC, "UE %04x SRS: extracted %d RBs channel energy starting at RB %d\n",
+              srs_ind->rnti, sched_ctrl->srs_feedback.srs_num_rbs, start_rb);
+      }
 
       break;
     }
@@ -2463,6 +2498,15 @@ static int collect_ul_candidates(gNB_MAC_INST *mac,
     cand.cqi = cqi;
     cand.beam_rsrp = UE->beam_rsrp;
     cand.beam_sinr = UE->beam_sinr;
+    cand.srs_rb_energy = sched_ctrl->srs_feedback.channel_est_valid ? sched_ctrl->srs_feedback.rb_channel_energy : NULL;
+    cand.srs_start_rb = sched_ctrl->srs_feedback.srs_start_rb;
+    cand.srs_num_rbs = sched_ctrl->srs_feedback.srs_num_rbs;
+    cand.srs_rb_h_re = sched_ctrl->srs_feedback.rb_h_valid
+                           ? (const int16_t(*)[2][2])sched_ctrl->srs_feedback.rb_h_re : NULL;
+    cand.srs_rb_h_im = sched_ctrl->srs_feedback.rb_h_valid
+                           ? (const int16_t(*)[2][2])sched_ctrl->srs_feedback.rb_h_im : NULL;
+    cand.srs_h_ng = sched_ctrl->srs_feedback.rb_h_ng;
+    cand.srs_h_nu = sched_ctrl->srs_feedback.rb_h_nu;
 
     /* Check if retransmission is necessary */
     int ul_harq_pid = sched_ctrl->retrans_ul_harq.head;

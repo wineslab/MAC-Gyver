@@ -502,6 +502,26 @@ typedef struct nr_srs_feedback {
   uint8_t sri;
   uint8_t ul_ri;
   uint8_t tpmi;
+  /// Per-RB normalized channel energy |H|² from SRS IQ matrix (geometric mean
+  /// over comb subcarriers in an emulated PHY, single sample per PRG in real
+  /// PHY).  Indexed as rb_channel_energy[rb - srs_start_rb], length =
+  /// srs_num_rbs.  Scheduler uses this for frequency-selective allocation.
+  float rb_channel_energy[MAX_BWP_SIZE];
+  uint16_t srs_start_rb;  ///< absolute starting RB of the SRS bandwidth
+  uint16_t srs_num_rbs;   ///< number of RBs covered by SRS
+  bool channel_est_valid;  ///< true once rb_channel_energy has been populated
+
+  /// Raw per-RB SRS channel estimates H[rb][gnb_ant][ue_port], int16 re/im as
+  /// delivered in the FAPI normalized IQ matrix.  Each report is independently
+  /// max-scaled, so this is RELATIVE shape only — never use absolutely; the
+  /// absolute anchor is the PUSCH-measured SINR.  Clamped to 2x2 (UL MMSE
+  /// scope).  Lets the scheduler compute per-layer post-MMSE SINR shapes
+  /// (rank-2 conditioning is invisible to the Frobenius rb_channel_energy).
+  int16_t rb_h_re[MAX_BWP_SIZE][2][2];
+  int16_t rb_h_im[MAX_BWP_SIZE][2][2];
+  uint8_t rb_h_ng;  ///< gNB antenna dim actually filled (<=2)
+  uint8_t rb_h_nu;  ///< UE port dim actually filled (<=2)
+  bool rb_h_valid;
 } nr_srs_feedback_t;
 
 typedef struct NR_UE_DL_BWP {
