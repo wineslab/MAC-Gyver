@@ -294,7 +294,11 @@ int nr_ul_proportional_fair(const nr_ul_sched_params_t *params, nr_ul_candidate_
       nr_ul_phr_advice_t advice;
       if (!nr_ul_check_phr(params, cand, rbSize, mcs, &advice)) {
         rbSize = advice.max_mcs_min_rb.rbSize;
-        mcs = advice.max_mcs_min_rb.mcs;
+        /* If even min_rb violates PHR, no compliant allocation exists.
+         * Keep the link-adaptation MCS; with deltaMCS disabled, lowering it
+         * does not reduce requested power and merely pins the UE at MCS 0. */
+        if (advice.max_mcs_min_rb.valid)
+          mcs = advice.max_mcs_min_rb.mcs;
       }
     }
 
