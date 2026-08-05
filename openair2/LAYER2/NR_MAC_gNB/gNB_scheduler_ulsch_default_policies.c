@@ -260,10 +260,12 @@ int nr_ul_proportional_fair(const nr_ul_sched_params_t *params, nr_ul_candidate_
     COMMIT_UL_ALLOC(params, cand, rbStart, cand->retx_rbSize, cand->sched_pusch.mcs, n_scheduled);
   }
 
-  /* Phase 2: Inactive UEs (no BSR data, need scheduling for TA/SR) */
+  /* Phase 2: UEs with no known payload, including candidates requested by a
+   * dApp, receive the minimum grant. */
   for (int j = 0; j < n_active; j++) {
     nr_ul_candidate_t *cand = order[j];
-    if (cand->is_retx || !cand->sched_inactive)
+    const bool needs_min_grant = cand->pending_bytes == 0 && (cand->sched_inactive || cand->requested_by_dapp);
+    if (cand->is_retx || !needs_min_grant)
       continue;
 
     uint16_t *vrb_map = params->vrb_map_UL[cand->alloc_beam_idx];
@@ -278,7 +280,8 @@ int nr_ul_proportional_fair(const nr_ul_sched_params_t *params, nr_ul_candidate_
   /* Phase 3: New data UEs — PF priority order, largest free block */
   for (int j = 0; j < n_active; j++) {
     nr_ul_candidate_t *cand = order[j];
-    if (cand->is_retx || cand->sched_inactive)
+    const bool needs_min_grant = cand->pending_bytes == 0 && (cand->sched_inactive || cand->requested_by_dapp);
+    if (cand->is_retx || needs_min_grant)
       continue;
 
     int block_start;
