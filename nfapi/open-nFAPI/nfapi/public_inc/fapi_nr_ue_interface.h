@@ -369,6 +369,7 @@ typedef struct
   nfapi_nr_ue_ul_beamforming_t beamforming;
   //OAI specific
   int16_t tx_power;
+  int16_t power_headroom; // Type-1 PH before 38.133 quantization
   fapi_nr_tx_request_body_t tx_request_body;
 } nfapi_nr_ue_pusch_pdu_t;
 
@@ -748,4 +749,3 @@ typedef struct {
 } fapi_nr_config_request_t;
 
 #endif
-

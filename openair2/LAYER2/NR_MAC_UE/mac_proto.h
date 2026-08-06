@@ -179,6 +179,22 @@ int get_pusch_tx_power_ue(
   bool is_rar_tx_retx,
   bool transform_precoding);
 
+int get_pusch_tx_power_ue_with_ph(
+  NR_UE_MAC_INST_t *mac,
+  int num_rb,
+  int start_prb,
+  uint16_t nb_symb_sch,
+  uint16_t nb_dmrs_prb,
+  uint16_t nb_ptrs_prb,
+  uint16_t qm,
+  uint16_t R,
+  uint16_t beta_offset_csi1,
+  uint32_t sum_bits_in_codeblocks,
+  int delta_pusch,
+  bool is_rar_tx_retx,
+  bool transform_precoding,
+  int *power_headroom);
+
 int get_srs_tx_power_ue(NR_UE_MAC_INST_t *mac,
                         NR_SRS_Resource_t *srs_resource,
                         NR_SRS_ResourceSet_t *srs_resource_set,

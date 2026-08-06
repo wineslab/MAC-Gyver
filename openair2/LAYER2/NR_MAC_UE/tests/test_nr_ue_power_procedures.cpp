@@ -329,20 +329,23 @@ TEST(pusch_power_control, pusch_power_data)
 
   const int BETA_OFFSET_CSI1_DEFAULT = 13;
   sum_bits_in_codeblocks = 0; // CSI-only
-  power = get_pusch_tx_power_ue(&mac,
-                                num_rb,
-                                start_prb,
-                                nb_symb_sch,
-                                nb_dmrs_prb,
-                                nb_ptrs_prb,
-                                Qm,
-                                R,
-                                BETA_OFFSET_CSI1_DEFAULT,
-                                sum_bits_in_codeblocks,
-                                delta_pusch,
-                                is_rar_tx_retx,
-                                transform_precoding);
+  int power_headroom = 0;
+  power = get_pusch_tx_power_ue_with_ph(&mac,
+                                        num_rb,
+                                        start_prb,
+                                        nb_symb_sch,
+                                        nb_dmrs_prb,
+                                        nb_ptrs_prb,
+                                        Qm,
+                                        R,
+                                        BETA_OFFSET_CSI1_DEFAULT,
+                                        sum_bits_in_codeblocks,
+                                        delta_pusch,
+                                        is_rar_tx_retx,
+                                        transform_precoding,
+                                        &power_headroom);
   EXPECT_EQ(power, P_CMAX) << "Expecting max tx power because of deltaMCS with CSI-only";
+  EXPECT_LT(power_headroom, 0) << "Type-1 PH must expose requested power above P_CMAX";
 }
 
 TEST(pusch_power_control, pusch_power_control_state_initialization)

@@ -420,20 +420,21 @@ int16_t compute_nr_SSB_PL(NR_UE_MAC_INST_t *mac)
   return pathloss;
 }
 
-// PUSCH transmission power according to 38.213 7.1
-int get_pusch_tx_power_ue(NR_UE_MAC_INST_t *mac,
-                          int num_rb,
-                          int start_prb,
-                          uint16_t nb_symb_sch,
-                          uint16_t nb_dmrs_prb,
-                          uint16_t nb_ptrs_prb,
-                          uint16_t qm,
-                          uint16_t R,
-                          uint16_t beta_offset_csi1,
-                          uint32_t sum_bits_in_codeblocks,
-                          int delta_pusch,
-                          bool is_rar_tx_retx,
-                          bool transform_precoding)
+// PUSCH transmission power and Type-1 PH according to 38.213 7.1 and 7.7.1
+int get_pusch_tx_power_ue_with_ph(NR_UE_MAC_INST_t *mac,
+                                  int num_rb,
+                                  int start_prb,
+                                  uint16_t nb_symb_sch,
+                                  uint16_t nb_dmrs_prb,
+                                  uint16_t nb_ptrs_prb,
+                                  uint16_t qm,
+                                  uint16_t R,
+                                  uint16_t beta_offset_csi1,
+                                  uint32_t sum_bits_in_codeblocks,
+                                  int delta_pusch,
+                                  bool is_rar_tx_retx,
+                                  bool transform_precoding,
+                                  int *power_headroom)
 {
   LOG_D(NR_MAC,
         "PUSCH tx power determination num_rb=%d start_prb=%d nb_symb_sch=%u nb_dmrs_prb=%u nb_ptrs_prb=%u Qm=%u R= %u "
@@ -565,7 +566,40 @@ int get_pusch_tx_power_ue(NR_UE_MAC_INST_t *mac,
         alpha * pathloss,
         DELTA_TF,
         f_b_f_c);
-  return min(P_CMAX, P_O_PUSCH + M_pusch_component + alpha * pathloss + DELTA_TF + f_b_f_c);
+  const int requested_power = P_O_PUSCH + M_pusch_component + alpha * pathloss + DELTA_TF + f_b_f_c;
+  if (power_headroom)
+    *power_headroom = P_CMAX - requested_power;
+  return min(P_CMAX, requested_power);
+}
+
+int get_pusch_tx_power_ue(NR_UE_MAC_INST_t *mac,
+                          int num_rb,
+                          int start_prb,
+                          uint16_t nb_symb_sch,
+                          uint16_t nb_dmrs_prb,
+                          uint16_t nb_ptrs_prb,
+                          uint16_t qm,
+                          uint16_t R,
+                          uint16_t beta_offset_csi1,
+                          uint32_t sum_bits_in_codeblocks,
+                          int delta_pusch,
+                          bool is_rar_tx_retx,
+                          bool transform_precoding)
+{
+  return get_pusch_tx_power_ue_with_ph(mac,
+                                       num_rb,
+                                       start_prb,
+                                       nb_symb_sch,
+                                       nb_dmrs_prb,
+                                       nb_ptrs_prb,
+                                       qm,
+                                       R,
+                                       beta_offset_csi1,
+                                       sum_bits_in_codeblocks,
+                                       delta_pusch,
+                                       is_rar_tx_retx,
+                                       transform_precoding,
+                                       NULL);
 }
 
 int get_srs_tx_power_ue(NR_UE_MAC_INST_t *mac,
