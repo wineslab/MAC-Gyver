@@ -448,7 +448,7 @@ NR_IF_Module_t *NR_IF_Module_init(int Mod_id) {
 
     nr_if_inst[Mod_id]->CC_mask=0;
     nr_if_inst[Mod_id]->NR_UL_indication = NR_UL_indication;
-    if (NFAPI_MODE == NFAPI_MONOLITHIC) {
+    if (NFAPI_MODE == NFAPI_MONOLITHIC || NFAPI_MODE == NFAPI_MODE_MACEMU) {
       nr_if_inst[Mod_id]->NR_slot_indication = run_scheduler_monolithic;
     } else if (NFAPI_MODE == NFAPI_MODE_PNF) {
       nr_if_inst[Mod_id]->NR_slot_indication = pnf_send_slot_ind;

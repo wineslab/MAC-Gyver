@@ -14,6 +14,8 @@
 #include "rlc.h"
 #include "tuntap_if.h"
 #include "system.h"
+#include "executables/softmodem-common.h"
+#include "nfapi/oai_integration/vendor_ext.h"
 
 static void reblock_tun_socket(int fd)
 {
@@ -165,13 +167,19 @@ static void start_sdap_tun_ue(ue_id_t ue_id, int pdu_session_id, int sock, const
 void create_ue_ip_if(const char *ipv4, const char *ipv6, int ue_id, int pdu_session_id, bool is_default)
 {
   char ifname[IFNAMSIZ];
-  tuntap_generate_ue_ifname(ifname, IFF_TUN, ue_id, is_default ? -1 : pdu_session_id);
+  /* In MACEMU multi-UE mode, use node_number for unique TUN interface names.
+   * Each UE process shares the gNB network namespace; node_number gives each
+   * process a distinct oaitun_ue{N+1} name and routing table. */
+  int tun_id = ue_id;
+  if (NFAPI_MODE == NFAPI_MODE_MACEMU)
+    tun_id = get_softmodem_params()->node_number;
+  tuntap_generate_ue_ifname(ifname, IFF_TUN, tun_id, is_default ? -1 : pdu_session_id);
   const int sock = tuntap_alloc(IFF_TUN, ifname);
   tun_config(ifname, ipv4, ipv6);
   if (ipv4) {
-    setup_ue_ipv4_route(ifname, ue_id, ipv4);
+    setup_ue_ipv4_route(ifname, tun_id, ipv4);
   }
-  start_sdap_tun_ue(ue_id, pdu_session_id, sock, ifname); // interface name suffix is ue_id+1
+  start_sdap_tun_ue(ue_id, pdu_session_id, sock, ifname); // SDAP uses original ue_id for data path
 }
 
 void create_ue_eth_if(int ue_id, int pdu_session_id, bool is_default)

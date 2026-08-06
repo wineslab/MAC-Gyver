@@ -1814,6 +1814,12 @@ add_executable(nr-softmodem
   ${OPENAIR_DIR}/common/utils/lte/prach_utils.c
   ${PHY_INTERFACE_DIR}/queue_t.c
   ${OPENAIR1_DIR}/PHY/TOOLS/phy_scope_interface.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_gnb.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_transport.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_channel.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_channel_yaml.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/jakes_fader.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_bler_worker.c
   )
 
 target_link_libraries(nr-softmodem PRIVATE
@@ -1828,7 +1834,7 @@ target_link_libraries(nr-softmodem PRIVATE
   # constructors run (the policy functions themselves aren't referenced).
   -Wl,--whole-archive nr_dl_policies -Wl,--no-whole-archive)
 
-target_link_libraries(nr-softmodem PRIVATE pthread m CONFIG_LIB rt)
+target_link_libraries(nr-softmodem PRIVATE pthread m CONFIG_LIB rt yaml)
 target_link_libraries(nr-softmodem PRIVATE ${T_LIB})
 target_link_libraries(nr-softmodem PRIVATE asn1_nr_rrc_hdrs asn1_lte_rrc_hdrs)
 target_link_libraries(nr-softmodem PRIVATE asn1_nr_rrc_hdrs asn1_lte_rrc_hdrs)
@@ -1884,6 +1890,12 @@ add_executable(nr-uesoftmodem
   ${OPENAIR_DIR}/executables/nr-ue.c
   ${OPENAIR_DIR}/executables/nr-ue-ru.c
   ${OPENAIR1_DIR}/PHY/TOOLS/phy_scope_interface.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_ue.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_transport.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_channel.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_channel_yaml.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/jakes_fader.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_bler_worker.c
   ${NFAPI_USER_DIR}/nfapi.c
   ${PHY_INTERFACE_DIR}/queue_t.c
   )
@@ -1896,7 +1908,7 @@ target_link_libraries(nr-uesoftmodem PRIVATE
   time_management softmodem_common
   -Wl,--end-group dl)
 
-target_link_libraries(nr-uesoftmodem PRIVATE pthread m CONFIG_LIB rt nr_ue_phy_meas)
+target_link_libraries(nr-uesoftmodem PRIVATE pthread m CONFIG_LIB rt nr_ue_phy_meas yaml)
 target_link_libraries(nr-uesoftmodem PRIVATE ${T_LIB})
 target_link_libraries(nr-uesoftmodem PRIVATE nr_nas lib_uicc usim_lib SECURITY)
 target_link_libraries(nr-uesoftmodem PRIVATE asn1_nr_rrc_hdrs asn1_lte_rrc_hdrs)

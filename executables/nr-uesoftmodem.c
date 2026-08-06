@@ -51,6 +51,12 @@ unsigned short config_frames[4] = {2,9,11,13};
 #include <openair2/NR_UE_PHY_INTERFACE/NR_IF_Module.h>
 #include <openair1/SCHED_NR_UE/fapi_nr_ue_l1.h>
 #include "nr_rlc/nr_rlc_oai_api.h"
+#include "nfapi/oai_integration/vendor_ext.h"
+#include "openair2/MAC_EMULATOR/macemu_common.h"
+
+/* MAC emulator functions (macemu_ue.c) */
+extern void macemu_ue_init(uint8_t ue_id);
+extern void macemu_ue_stop(void);
 /* Callbacks, globals and object handlers */
 
 //#include "stats.h"
@@ -253,20 +259,24 @@ int main(int argc, char **argv)
 
   init_opt();
 
-  int ret_loader = load_nrLDPC_coding_interface(NULL, &nrLDPC_coding_interface, 32);
-  AssertFatal(ret_loader == 0, "error loading LDPC library\n");
+  if (NFAPI_MODE != NFAPI_MODE_MACEMU) {
+    int ret_loader = load_nrLDPC_coding_interface(NULL, &nrLDPC_coding_interface, 32);
+    AssertFatal(ret_loader == 0, "error loading LDPC library\n");
+  }
 
   // strdup to put the sring in the core file for post mortem identification
   char *pckg = strdup(OAI_PACKAGE_VERSION);
   LOG_I(HW, "Version: %s\n", pckg);
 
-  nrPHY_vars_UE_g = calloc_or_fail(NB_UE_INST, sizeof(*nrPHY_vars_UE_g));
-  for (int inst = 0; inst < NB_UE_INST; inst++) {
-    nrPHY_vars_UE_g[inst] = calloc_or_fail(MAX_NUM_CCs, sizeof(*nrPHY_vars_UE_g[inst]));
-    for (int CC_id = 0; CC_id < MAX_NUM_CCs; CC_id++) {
-      nrPHY_vars_UE_g[inst][CC_id] = calloc_or_fail(1, sizeof(*nrPHY_vars_UE_g[inst][CC_id]));
-      // All instances use the same coding interface
-      nrPHY_vars_UE_g[inst][CC_id]->nrLDPC_coding_interface = nrLDPC_coding_interface;
+  if (NFAPI_MODE != NFAPI_MODE_MACEMU) {
+    nrPHY_vars_UE_g = calloc_or_fail(NB_UE_INST, sizeof(*nrPHY_vars_UE_g));
+    for (int inst = 0; inst < NB_UE_INST; inst++) {
+      nrPHY_vars_UE_g[inst] = calloc_or_fail(MAX_NUM_CCs, sizeof(*nrPHY_vars_UE_g[inst]));
+      for (int CC_id = 0; CC_id < MAX_NUM_CCs; CC_id++) {
+        nrPHY_vars_UE_g[inst][CC_id] = calloc_or_fail(1, sizeof(*nrPHY_vars_UE_g[inst][CC_id]));
+        // All instances use the same coding interface
+        nrPHY_vars_UE_g[inst][CC_id]->nrLDPC_coding_interface = nrLDPC_coding_interface;
+      }
     }
   }
 
@@ -287,152 +297,164 @@ int main(int argc, char **argv)
              get_nrUE_params()->rbconfig_file,
              nrue_get_cell(0)->numerology);
 
-  // start time manager with some reasonable default for the running mode
-  // (may be overwritten in configuration file or command line)
-  void nr_pdcp_ms_tick(void);
-  void nr_rlc_ms_tick(void);
-  time_manager_tick_function_t tick_functions[] = {
-    nr_pdcp_ms_tick,
-    nr_rlc_ms_tick
-  };
-  int tick_functions_count = 2;
-  time_manager_start(tick_functions, tick_functions_count,
-                     // iq_samples time source for rfsim,
-                     // realtime time source if not
-                     IS_SOFTMODEM_RFSIM ? TIME_SOURCE_IQ_SAMPLES
-                                        : TIME_SOURCE_REALTIME);
+  if (NFAPI_MODE == NFAPI_MODE_MACEMU) {
+    /* MAC emulator mode: skip PHY/RU init, start macemu slot clock */
+    LOG_I(PHY, "[MACEMU] Skipping PHY/RU init, starting MAC emulator UE\n");
 
-  // initialize per-cell frame parameters
-  for (int cell_id = 0; cell_id < nrue_get_cell_count(); cell_id++) {
-    int ru_id = nrue_get_cell(cell_id)->ru_id;
-    AssertFatal(ru_id >= 0 && ru_id < nrue_get_ru_count(),
-                "Invalid ru_id (%d) for cell %d. Should be >= 0 and < %d\n",
-                ru_id,
-                cell_id,
-                nrue_get_ru_count());
-    AssertFatal(nrue_get_ru(ru_id)->used_by_cell == -1,
-                "RU %d is already used by cell %d and therefore cannot also be used by cell %d\n",
-                ru_id,
-                nrue_get_ru(ru_id)->used_by_cell,
-                cell_id);
-    nrue_set_ru_cell_id(ru_id, cell_id);
+    void nr_pdcp_ms_tick(void);
+    void nr_rlc_ms_tick(void);
+    time_manager_tick_function_t tick_functions[] = { nr_pdcp_ms_tick, nr_rlc_ms_tick };
+    time_manager_start(tick_functions, 2, TIME_SOURCE_REALTIME);
 
-    set_fp_options(cell_id, ru_id);
-    if (IS_SA_MODE(get_softmodem_params()) || get_softmodem_params()->sl_mode)
-      nr_init_frame_parms_ue_sa(nrue_get_cell_fp(cell_id), nrue_get_cell(cell_id));
-  }
+    macemu_ue_init((uint8_t)get_softmodem_params()->node_number);
+  } else {
+    // start time manager with some reasonable default for the running mode
+    // (may be overwritten in configuration file or command line)
+    void nr_pdcp_ms_tick(void);
+    void nr_rlc_ms_tick(void);
+    time_manager_tick_function_t tick_functions[] = {
+      nr_pdcp_ms_tick,
+      nr_rlc_ms_tick
+    };
+    int tick_functions_count = 2;
+    time_manager_start(tick_functions, tick_functions_count,
+                       // iq_samples time source for rfsim,
+                       // realtime time source if not
+                       IS_SOFTMODEM_RFSIM ? TIME_SOURCE_IQ_SAMPLES
+                                          : TIME_SOURCE_REALTIME);
 
-  int cell_id = 0;
-  for (int inst = 0; inst < NB_UE_INST; inst++) {
-    NR_UE_MAC_INST_t *mac = get_mac_inst(inst);
-
-    for (int CC_id = 0; CC_id < MAX_NUM_CCs; CC_id++) {
-      PHY_VARS_NR_UE *UE_CC = nrPHY_vars_UE_g[inst][CC_id];
-
-      AssertFatal(cell_id >= 0 && cell_id < nrue_get_cell_count(),
-                  "There are not enough cell definitions for all UEs! NB_UE_INST = %d, MAX_NUM_CCs = %d, nrue_cell_count = %d\n",
-                  NB_UE_INST,
-                  MAX_NUM_CCs,
-                  nrue_get_cell_count());
-      nrUE_cell_params_t cell = *nrue_get_cell(cell_id);
-
-      AssertFatal(cell.used_by_ue == -1,
-                  "Cell %d is already used by UE %d and cannot also be used by UE %d as cells map 1:1 to RUs and RU sharing is not implemented\n",
+    // initialize per-cell frame parameters
+    for (int cell_id = 0; cell_id < nrue_get_cell_count(); cell_id++) {
+      int ru_id = nrue_get_cell(cell_id)->ru_id;
+      AssertFatal(ru_id >= 0 && ru_id < nrue_get_ru_count(),
+                  "Invalid ru_id (%d) for cell %d. Should be >= 0 and < %d\n",
+                  ru_id,
                   cell_id,
-                  cell.used_by_ue,
-                  inst);
-      cell.used_by_ue = inst;
+                  nrue_get_ru_count());
+      AssertFatal(nrue_get_ru(ru_id)->used_by_cell == -1,
+                  "RU %d is already used by cell %d and therefore cannot also be used by cell %d\n",
+                  ru_id,
+                  nrue_get_ru(ru_id)->used_by_cell,
+                  cell_id);
+      nrue_set_ru_cell_id(ru_id, cell_id);
 
-      set_UE_options(CC_id, UE_CC, cell.ru_id);
-      init_nr_ue_phy_cpu_stats(&UE_CC->phy_cpu_stats);
-
-      NR_DL_FRAME_PARMS *fp = nrue_get_cell_fp(cell_id);
-      if (!IS_SA_MODE(get_softmodem_params()) && !get_softmodem_params()->sl_mode) {
-        do {
-          notifiedFIFO_elt_t *elt = pollNotifiedFIFO(&mac->input_nf);
-          if (!elt) {
-            break;
-          }
-          process_msg_rcc_to_mac(NotifiedFifoData(elt), inst);
-          delNotifiedFIFO_elt(elt);
-        } while (true);
-        fapi_nr_config_request_t *nrUE_config = &UE_CC->nrUE_config;
-        nr_init_frame_parms_ue(fp, nrUE_config, mac->nr_band);
-
-        cell.band = mac->nr_band;
-        cell.rf_frequency = fp->dl_CarrierFreq;
-        cell.rf_freq_offset = fp->ul_CarrierFreq - fp->dl_CarrierFreq;
-        cell.numerology = fp->numerology_index;
-        cell.N_RB_DL = fp->N_RB_DL;
-        cell.ssb_start = fp->ssb_start_subcarrier;
-      }
-      nrue_set_cell(cell_id, &cell);
-
-      UE_CC->frame_parms = *fp;
-      mac->nr_band = cell.band;
-      mac->ssb_start_subcarrier = cell.ssb_start;
-      mac->dl_frequency = cell.rf_frequency;
-
-      UE_CC->sl_mode = get_softmodem_params()->sl_mode;
-      init_actor(&UE_CC->sync_actor, "SYNC_", -1);
-      if (get_nrUE_params()->num_dl_actors > 0) {
-        UE_CC->dl_actors = calloc_or_fail(get_nrUE_params()->num_dl_actors, sizeof(*UE_CC->dl_actors));
-        for (int i = 0; i < get_nrUE_params()->num_dl_actors; i++) {
-          init_actor(&UE_CC->dl_actors[i], "DL_", -1);
-        }
-      }
-      if (get_nrUE_params()->num_ul_actors > 0) {
-        UE_CC->ul_actors = calloc_or_fail(get_nrUE_params()->num_ul_actors, sizeof(*UE_CC->ul_actors));
-        for (int i = 0; i < get_nrUE_params()->num_ul_actors; i++) {
-          init_actor(&UE_CC->ul_actors[i], "UL_", -1);
-        }
-      }
-      init_nr_ue_vars(UE_CC, inst);
-
-      if (UE_CC->sl_mode) {
-        AssertFatal(UE_CC->sl_mode == 2, "Only Sidelink mode 2 supported. Mode 1 not yet supported\n");
-        DevAssert(mac->if_module != NULL && mac->if_module->sl_phy_config_request != NULL);
-        nr_sl_phy_config_t *phycfg = &mac->SL_MAC_PARAMS->sl_phy_config;
-        phycfg->sl_config_req.sl_carrier_config.sl_num_rx_ant = get_nrUE_params()->nb_antennas_rx;
-        phycfg->sl_config_req.sl_carrier_config.sl_num_tx_ant = get_nrUE_params()->nb_antennas_tx;
-        mac->if_module->sl_phy_config_request(phycfg);
-        sl_nr_ue_phy_params_t *sl_phy = &UE_CC->SL_UE_PHY_PARAMS;
-        nr_init_frame_parms_ue_sl(&sl_phy->sl_frame_params,
-                                  &sl_phy->sl_config,
-                                  get_softmodem_params()->threequarter_fs,
-                                  get_nrUE_params()->ofdm_offset_divisor);
-        sl_ue_phy_init(UE_CC);
-      }
-
-      cell_id++; // initially connect each UE and carrier to its own cell
+      set_fp_options(cell_id, ru_id);
+      if (IS_SA_MODE(get_softmodem_params()) || get_softmodem_params()->sl_mode)
+        nr_init_frame_parms_ue_sa(nrue_get_cell_fp(cell_id), nrue_get_cell(cell_id));
     }
-  }
 
-  nrue_init_openair0();
+    int cell_id = 0;
+    for (int inst = 0; inst < NB_UE_INST; inst++) {
+      NR_UE_MAC_INST_t *mac = get_mac_inst(inst);
 
-  lock_memory_to_ram();
+      for (int CC_id = 0; CC_id < MAX_NUM_CCs; CC_id++) {
+        PHY_VARS_NR_UE *UE_CC = nrPHY_vars_UE_g[inst][CC_id];
 
-  if (IS_SOFTMODEM_DOSCOPE) {
-    load_softscope("nr", nrPHY_vars_UE_g[0][0]);
-  }
-  if (IS_SOFTMODEM_IMSCOPE_ENABLED) {
-    load_softscope("im", nrPHY_vars_UE_g[0][0]);
-  }
-  AssertFatal(!(IS_SOFTMODEM_IMSCOPE_ENABLED && IS_SOFTMODEM_IMSCOPE_RECORD_ENABLED),
-              "Data recoding and ImScope cannot be enabled at the same time\n");
-  if (IS_SOFTMODEM_IMSCOPE_RECORD_ENABLED) {
-    load_module_shlib("imscope_record", NULL, 0, nrPHY_vars_UE_g[0][0]);
-  }
+        AssertFatal(cell_id >= 0 && cell_id < nrue_get_cell_count(),
+                    "There are not enough cell definitions for all UEs! NB_UE_INST = %d, MAX_NUM_CCs = %d, nrue_cell_count = %d\n",
+                    NB_UE_INST,
+                    MAX_NUM_CCs,
+                    nrue_get_cell_count());
+        nrUE_cell_params_t cell = *nrue_get_cell(cell_id);
 
-  // Launch a temporary high-priority thread to start the UE RU, ensuring radio library threads inherit this priority
-  pthread_t ru_start_thread;
-  threadCreate(&ru_start_thread, nrue_ru_start_thread, NULL, "ru_start_thread", -1, OAI_PRIORITY_RT_MAX);
-  int ret = pthread_join(ru_start_thread, NULL);
-  AssertFatal(ret == 0, "pthread_join error %d, errno %d (%s)\n", ret, errno, strerror(errno));
+        AssertFatal(cell.used_by_ue == -1,
+                    "Cell %d is already used by UE %d and cannot also be used by UE %d as cells map 1:1 to RUs and RU sharing is not implemented\n",
+                    cell_id,
+                    cell.used_by_ue,
+                    inst);
+        cell.used_by_ue = inst;
 
-  for (int inst = 0; inst < NB_UE_INST; inst++) {
-    LOG_I(PHY,"Intializing UE Threads for instance %d ...\n", inst);
-    init_NR_UE_threads(nrPHY_vars_UE_g[inst][0]);
+        set_UE_options(CC_id, UE_CC, cell.ru_id);
+        init_nr_ue_phy_cpu_stats(&UE_CC->phy_cpu_stats);
+
+        NR_DL_FRAME_PARMS *fp = nrue_get_cell_fp(cell_id);
+        if (!IS_SA_MODE(get_softmodem_params()) && !get_softmodem_params()->sl_mode) {
+          do {
+            notifiedFIFO_elt_t *elt = pollNotifiedFIFO(&mac->input_nf);
+            if (!elt) {
+              break;
+            }
+            process_msg_rcc_to_mac(NotifiedFifoData(elt), inst);
+            delNotifiedFIFO_elt(elt);
+          } while (true);
+          fapi_nr_config_request_t *nrUE_config = &UE_CC->nrUE_config;
+          nr_init_frame_parms_ue(fp, nrUE_config, mac->nr_band);
+
+          cell.band = mac->nr_band;
+          cell.rf_frequency = fp->dl_CarrierFreq;
+          cell.rf_freq_offset = fp->ul_CarrierFreq - fp->dl_CarrierFreq;
+          cell.numerology = fp->numerology_index;
+          cell.N_RB_DL = fp->N_RB_DL;
+          cell.ssb_start = fp->ssb_start_subcarrier;
+        }
+        nrue_set_cell(cell_id, &cell);
+
+        UE_CC->frame_parms = *fp;
+        mac->nr_band = cell.band;
+        mac->ssb_start_subcarrier = cell.ssb_start;
+        mac->dl_frequency = cell.rf_frequency;
+
+        UE_CC->sl_mode = get_softmodem_params()->sl_mode;
+        init_actor(&UE_CC->sync_actor, "SYNC_", -1);
+        if (get_nrUE_params()->num_dl_actors > 0) {
+          UE_CC->dl_actors = calloc_or_fail(get_nrUE_params()->num_dl_actors, sizeof(*UE_CC->dl_actors));
+          for (int i = 0; i < get_nrUE_params()->num_dl_actors; i++) {
+            init_actor(&UE_CC->dl_actors[i], "DL_", -1);
+          }
+        }
+        if (get_nrUE_params()->num_ul_actors > 0) {
+          UE_CC->ul_actors = calloc_or_fail(get_nrUE_params()->num_ul_actors, sizeof(*UE_CC->ul_actors));
+          for (int i = 0; i < get_nrUE_params()->num_ul_actors; i++) {
+            init_actor(&UE_CC->ul_actors[i], "UL_", -1);
+          }
+        }
+        init_nr_ue_vars(UE_CC, inst);
+
+        if (UE_CC->sl_mode) {
+          AssertFatal(UE_CC->sl_mode == 2, "Only Sidelink mode 2 supported. Mode 1 not yet supported\n");
+          DevAssert(mac->if_module != NULL && mac->if_module->sl_phy_config_request != NULL);
+          nr_sl_phy_config_t *phycfg = &mac->SL_MAC_PARAMS->sl_phy_config;
+          phycfg->sl_config_req.sl_carrier_config.sl_num_rx_ant = get_nrUE_params()->nb_antennas_rx;
+          phycfg->sl_config_req.sl_carrier_config.sl_num_tx_ant = get_nrUE_params()->nb_antennas_tx;
+          mac->if_module->sl_phy_config_request(phycfg);
+          sl_nr_ue_phy_params_t *sl_phy = &UE_CC->SL_UE_PHY_PARAMS;
+          nr_init_frame_parms_ue_sl(&sl_phy->sl_frame_params,
+                                    &sl_phy->sl_config,
+                                    get_softmodem_params()->threequarter_fs,
+                                    get_nrUE_params()->ofdm_offset_divisor);
+          sl_ue_phy_init(UE_CC);
+        }
+
+        cell_id++; // initially connect each UE and carrier to its own cell
+      }
+    }
+
+    nrue_init_openair0();
+
+    lock_memory_to_ram();
+
+    if (IS_SOFTMODEM_DOSCOPE) {
+      load_softscope("nr", nrPHY_vars_UE_g[0][0]);
+    }
+    if (IS_SOFTMODEM_IMSCOPE_ENABLED) {
+      load_softscope("im", nrPHY_vars_UE_g[0][0]);
+    }
+    AssertFatal(!(IS_SOFTMODEM_IMSCOPE_ENABLED && IS_SOFTMODEM_IMSCOPE_RECORD_ENABLED),
+                "Data recoding and ImScope cannot be enabled at the same time\n");
+    if (IS_SOFTMODEM_IMSCOPE_RECORD_ENABLED) {
+      load_module_shlib("imscope_record", NULL, 0, nrPHY_vars_UE_g[0][0]);
+    }
+
+    // Launch a temporary high-priority thread to start the UE RU, ensuring radio library threads inherit this priority
+    pthread_t ru_start_thread;
+    threadCreate(&ru_start_thread, nrue_ru_start_thread, NULL, "ru_start_thread", -1, OAI_PRIORITY_RT_MAX);
+    int ret = pthread_join(ru_start_thread, NULL);
+    AssertFatal(ret == 0, "pthread_join error %d, errno %d (%s)\n", ret, errno, strerror(errno));
+
+    for (int inst = 0; inst < NB_UE_INST; inst++) {
+      LOG_I(PHY,"Intializing UE Threads for instance %d ...\n", inst);
+      init_NR_UE_threads(nrPHY_vars_UE_g[inst][0]);
+    }
   }
 
   // wait for end of program
@@ -450,31 +472,35 @@ int main(int argc, char **argv)
   LOG_W(NR_PHY, "Returned from ITTI signal handler\n");
   oai_exit = 1;
 
-  nrue_ru_stop();
+  if (NFAPI_MODE == NFAPI_MODE_MACEMU) {
+    macemu_ue_stop();
+  } else {
+    nrue_ru_stop();
 
-  if (nrPHY_vars_UE_g && nrPHY_vars_UE_g[0]) {
-    for (int CC_id = 0; CC_id < MAX_NUM_CCs; CC_id++) {
-      PHY_VARS_NR_UE *phy_vars = nrPHY_vars_UE_g[0][CC_id];
-      if (phy_vars) {
-        for (int i = 0; i < get_nrUE_params()->num_ul_actors; i++) {
-          shutdown_actor(&phy_vars->ul_actors[i]);
-        }
-        for (int i = 0; i < get_nrUE_params()->num_dl_actors; i++) {
-          shutdown_actor(&phy_vars->dl_actors[i]);
-        }
-        int ret = pthread_join(phy_vars->main_thread, NULL);
-        AssertFatal(ret == 0, "pthread_join error %d, errno %d (%s)\n", ret, errno, strerror(errno));
-        if (!IS_SOFTMODEM_NOSTATS) {
-          ret = pthread_join(phy_vars->stat_thread, NULL);
+    if (nrPHY_vars_UE_g && nrPHY_vars_UE_g[0]) {
+      for (int CC_id = 0; CC_id < MAX_NUM_CCs; CC_id++) {
+        PHY_VARS_NR_UE *phy_vars = nrPHY_vars_UE_g[0][CC_id];
+        if (phy_vars) {
+          for (int i = 0; i < get_nrUE_params()->num_ul_actors; i++) {
+            shutdown_actor(&phy_vars->ul_actors[i]);
+          }
+          for (int i = 0; i < get_nrUE_params()->num_dl_actors; i++) {
+            shutdown_actor(&phy_vars->dl_actors[i]);
+          }
+          int ret = pthread_join(phy_vars->main_thread, NULL);
           AssertFatal(ret == 0, "pthread_join error %d, errno %d (%s)\n", ret, errno, strerror(errno));
+          if (!IS_SOFTMODEM_NOSTATS) {
+            ret = pthread_join(phy_vars->stat_thread, NULL);
+            AssertFatal(ret == 0, "pthread_join error %d, errno %d (%s)\n", ret, errno, strerror(errno));
+          }
         }
       }
     }
+
+    nrue_ru_end();
+
+    free_nrLDPC_coding_interface(&nrLDPC_coding_interface);
   }
-
-  nrue_ru_end();
-
-  free_nrLDPC_coding_interface(&nrLDPC_coding_interface);
 
   time_manager_finish();
 

@@ -69,6 +69,11 @@ unsigned short config_frames[4] = {2,9,11,13};
 #include "x2ap_eNB.h"
 #include "openair1/SCHED_NR/sched_nr.h"
 #include "openair2/SDAP/nr_sdap/nr_sdap.h"
+#include "openair2/MAC_EMULATOR/macemu_common.h"
+
+/* MAC emulator functions (macemu_gnb.c) */
+extern void macemu_gnb_init(void);
+extern void macemu_gnb_stop(void);
 
 RAN_CONTEXT_t RC;
 pthread_cond_t nfapi_sync_cond;
@@ -600,9 +605,14 @@ int main( int argc, char **argv ) {
 
   // start the main threads
 
+  if (NFAPI_MODE == NFAPI_MODE_MACEMU) {
+    /* In MACEMU mode, mark L1 as configured (no PHY/RU to wait for) */
+    for (int i = 0; i < RC.nb_nr_L1_inst; i++)
+      RC.gNB[i]->configured = 1;
+  }
   wait_gNBs();
   int sl_ahead = NFAPI_MODE == NFAPI_MODE_AERIAL ? 0 : 6;
-  if (RC.nb_RU >0) {
+  if (RC.nb_RU >0 && NFAPI_MODE != NFAPI_MODE_MACEMU) {
     init_NR_RU(uniqCfg, get_softmodem_params()->rf_config_file);
 
     for (ru_id=0; ru_id<RC.nb_RU; ru_id++) {
@@ -636,7 +646,7 @@ int main( int argc, char **argv ) {
   if (NFAPI_MODE != NFAPI_MODE_PNF && (NODE_IS_DU(node_type) || NODE_IS_MONOLITHIC(node_type)))
     wait_f1_setup_response();
 
-  if (RC.nb_RU > 0)
+  if (RC.nb_RU > 0 && NFAPI_MODE != NFAPI_MODE_MACEMU)
     start_NR_RU();
 
   if (NFAPI_MODE == NFAPI_MODE_PNF) {
@@ -649,8 +659,10 @@ int main( int argc, char **argv ) {
   nvIPC_Init(nrmac->nvipc_params_s);
 #endif
 
-  for (int idx = 0; idx < RC.nb_nr_L1_inst; idx++)
-    RC.gNB[idx]->if_inst->sl_ahead = sl_ahead;
+  if (NFAPI_MODE != NFAPI_MODE_MACEMU) {
+    for (int idx = 0; idx < RC.nb_nr_L1_inst; idx++)
+      RC.gNB[idx]->if_inst->sl_ahead = sl_ahead;
+  }
 
   if (NFAPI_MODE==NFAPI_MODE_PNF) {
     wait_nfapi_init();
@@ -674,23 +686,29 @@ int main( int argc, char **argv ) {
   }
 
   if (RC.nb_nr_L1_inst > 0) {
-    wait_RUs();
-    // once all RUs are ready initialize the rest of the gNBs ((dependence on final RU parameters after configuration)
+    if (NFAPI_MODE == NFAPI_MODE_MACEMU) {
+      // MAC emulator mode: skip RU/L1 init, start slot clock thread
+      LOG_I(PHY, "[MACEMU] Skipping RU/L1 init, starting MAC emulator\n");
+      macemu_gnb_init();
+    } else {
+      wait_RUs();
+      // once all RUs are ready initialize the rest of the gNBs ((dependence on final RU parameters after configuration)
 
-    if (IS_SOFTMODEM_DOSCOPE) {
-      sleep(1);
-      scopeParms_t p;
-      p.argc = &argc;
-      p.argv = argv;
-      p.gNB = RC.gNB[0];
-      p.ru = RC.ru[0];
       if (IS_SOFTMODEM_DOSCOPE) {
-        load_softscope("nr", &p);
+        sleep(1);
+        scopeParms_t p;
+        p.argc = &argc;
+        p.argv = argv;
+        p.gNB = RC.gNB[0];
+        p.ru = RC.ru[0];
+        if (IS_SOFTMODEM_DOSCOPE) {
+          load_softscope("nr", &p);
+        }
       }
-    }
 
-    if (NFAPI_MODE != NFAPI_MODE_PNF && NFAPI_MODE != NFAPI_MODE_VNF && NFAPI_MODE != NFAPI_MODE_AERIAL) {
-      init_eNB_afterRU();
+      if (NFAPI_MODE != NFAPI_MODE_PNF && NFAPI_MODE != NFAPI_MODE_VNF && NFAPI_MODE != NFAPI_MODE_AERIAL) {
+        init_eNB_afterRU();
+      }
     }
 
     // connect the TX/RX buffers
