@@ -2079,22 +2079,17 @@ static void nr_ue_get_sdu_mac_ce_post(NR_UE_MAC_INST_t *mac,
   for (int lcg_id = 0; lcg_id < NR_MAX_NUM_LCGID; lcg_id++)
     num_lcg_id_with_data += LCG_bytes[lcg_id] > 0;
   int long_bsr_sz = num_lcg_id_with_data + sizeof(NR_BSR_LONG) + sizeof(NR_MAC_SUBHEADER_SHORT);
-  if (num_lcg_id_with_data < 2 && padding_len >= short_bsr_sz) {
-    mac_ce_p->bsr.type_bsr = b_short;
-    mac_ce_p->bsr.bsr.s.LcgID = lcg_id_bsr_max;
-    mac_ce_p->bsr.bsr.s.Buffer_size =
-        nr_locate_BsrIndexByBufferSize(NR_SHORT_BSR_TABLE_SIZE, LCG_bytes[lcg_id_bsr_max]);
-    LOG_D(NR_MAC,
-          "[UE %d] sfn %d.%d BSR Trigger=0x%x report SHORT BSR with level %d for LCGID %d\n",
-          mac->ue_id,
-          frame,
-          slot,
-          sched_info->BSR_reporting_active,
-          mac_ce_p->bsr.bsr.s.Buffer_size,
-          lcg_id_bsr_max);
-  } else if (padding_len >= long_bsr_sz) {
-    /* if the number of padding bits is equal to or larger than the size of the Long BSR plus its subheader,
-       report Long BSR whatever periodic or regular BSR*/
+  /* TS 38.321 Section 5.4.5 — Padding BSR selection (rewritten for correctness):
+     1. padding >= Long BSR size → Long BSR
+     2. padding >= Short BSR size but < Long BSR size:
+        - >1 LCG with data → Short Truncated BSR (highest priority LCG)
+        - else → Short BSR
+     3. padding < Short BSR size → no BSR
+     The old code sent a Long Truncated BSR with only a bitmap and no buffer size
+     bytes when padding was exactly 3 bytes with >=2 LCGs, causing the gNB to read
+     garbage and set estimated_ul_buffer=0. */
+  if (padding_len >= long_bsr_sz) {
+    /* enough room for full Long BSR */
     mac_ce_p->bsr.type_bsr = b_long;
     uint8_t *tmp = mac_ce_p->bsr.bsr.lcg_bsr;
     for (int lcg_id = 0; lcg_id < 8; lcg_id++) {
@@ -2114,21 +2109,26 @@ static void nr_ue_get_sdu_mac_ce_post(NR_UE_MAC_INST_t *mac,
           tmp[5],
           tmp[6],
           tmp[7]);
-  } else if (padding_len == short_bsr_sz) {
-    mac_ce_p->bsr.type_bsr = b_short_trunc;
+  } else if (padding_len >= short_bsr_sz) {
+    /* room for Short BSR but not Long BSR */
+    if (num_lcg_id_with_data > 1) {
+      /* >1 LCG has data: report Truncated BSR of the highest priority LCG */
+      mac_ce_p->bsr.type_bsr = b_short_trunc;
+    } else {
+      mac_ce_p->bsr.type_bsr = b_short;
+    }
     mac_ce_p->bsr.bsr.s.LcgID = lcg_id_bsr_max;
     mac_ce_p->bsr.bsr.s.Buffer_size =
         nr_locate_BsrIndexByBufferSize(NR_SHORT_BSR_TABLE_SIZE, LCG_bytes[lcg_id_bsr_max]);
-  } else if (padding_len >= sizeof(NR_BSR_LONG) + sizeof(NR_MAC_SUBHEADER_SHORT)) {
-    mac_ce_p->bsr.type_bsr = b_long_trunc;
-    //  Fixme: this should be sorted by (TS 38.321, 5.4.5)
-    // the logical channels having data available for
-    // transmission following a decreasing order of the highest priority logical channel (with or without data
-    // available for transmission) in each of these LCG(s), and in case of equal priority, in increasing order of LCGID
-    uint8_t *tmp = mac_ce_p->bsr.bsr.lcg_bsr;
-    for (int lcg_id = 0; lcg_id < 8; lcg_id++) {
-      tmp[lcg_id] = nr_locate_BsrIndexByBufferSize(NR_LONG_BSR_TABLE_SIZE, LCG_bytes[lcg_id]);
-    }
+    LOG_D(NR_MAC,
+          "[UE %d] sfn %d.%d BSR Trigger=0x%x report %s BSR with level %d for LCGID %d\n",
+          mac->ue_id,
+          frame,
+          slot,
+          sched_info->BSR_reporting_active,
+          num_lcg_id_with_data > 1 ? "SHORT TRUNC" : "SHORT",
+          mac_ce_p->bsr.bsr.s.Buffer_size,
+          lcg_id_bsr_max);
   } else
     LOG_D(NR_MAC, "Can't add any BSR, not enough padding\n");
 
