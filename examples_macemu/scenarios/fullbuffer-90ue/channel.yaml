@@ -1,0 +1,16 @@
+#@ ues: 90
+#@ duration_s: 180
+#@ dl_mbps: 150
+#@ ul_mbps: 60
+#@ mode: throughput
+#
+# Full-capacity stress: 90 UEs with saturated traffic and no channel model.
+# The ideal link isolates attach, scheduling, and slot-clock scalability.
+
+gnb:
+  tx_power_dbm: 24
+  antenna_gain_dbi: 8
+  noise_figure_db: 5
+
+ue_defaults:
+  noise_figure_db: 9

@@ -1,0 +1,43 @@
+#@ ues: 2
+#@ duration_s: 30
+#@ dl_mbps: 120
+#@ ul_mbps: 40
+#@ mode: throughput
+#
+# Hello world: two static UEs under saturated bidirectional traffic on a
+# strong CDL-C channel (30 ns delay spread).
+
+gnb:
+  tx_power_dbm: 24
+  antenna_gain_dbi: 8
+  noise_figure_db: 5
+
+ue_defaults:
+  noise_figure_db: 9
+
+srs_noise: true
+
+pathloss_models:
+  near_cell:
+    type: fixed
+    fixed_db: 80
+
+fading_profiles:
+  cdl_c_static:
+    type: cdl
+    cdl_profile: C
+    delay_spread_ns: 30
+    doppler_hz: 0
+
+# EM9293/Foxconn hardware-mismatch profile.
+radio_profiles:
+  em9293:
+    bler_floor: 1.2e-5
+    pucch_dtx_window_ns: 475
+    pucch_dtx_sigma_ns: 140
+
+ues:
+  - ue_ids: [0, 1]
+    radio_profile: em9293
+    pathloss_model: near_cell
+    fading_profile: cdl_c_static

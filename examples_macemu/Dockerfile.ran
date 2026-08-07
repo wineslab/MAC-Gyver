@@ -1,0 +1,12 @@
+FROM ran-base:latest
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        iproute2 \
+        iputils-ping \
+        iperf \
+        iperf3 \
+        libyaml-dev \
+        net-tools && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*

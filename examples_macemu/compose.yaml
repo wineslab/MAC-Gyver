@@ -1,0 +1,225 @@
+name: macemu-example
+
+x-ran-common: &ran-common
+  image: macemu-ran:latest
+  working_dir: /oai-ran
+  privileged: true
+  environment:
+    TZ: Europe/Paris
+    LD_LIBRARY_PATH: /oai-ran/cmake_targets/ran_build/build
+    MACEMU_CHANNEL_CONFIG: /opt/macemu/channel.yaml
+    MACEMU_SLOT_CPU: ${MACEMU_SLOT_CPU:-}
+    MACEMU_BLER_CPU: ${MACEMU_BLER_CPU:-}
+  volumes:
+    - ..:/oai-ran
+    - ${MACEMU_SCENARIO:-./scenarios/static-2ue}/channel.yaml:/opt/macemu/channel.yaml:ro
+
+services:
+  mysql:
+    container_name: oai-mysql
+    image: mysql:8.0
+    init: true
+    environment:
+      TZ: Europe/Paris
+      MYSQL_DATABASE: oai_db
+      MYSQL_USER: test
+      MYSQL_PASSWORD: test
+      MYSQL_ROOT_PASSWORD: linux
+    volumes:
+      - ./common/core-network/oai_db.sql:/docker-entrypoint-initdb.d/oai_db.sql:ro
+      - ./common/core-network/mysql-healthcheck.sh:/tmp/mysql-healthcheck.sh:ro
+    healthcheck:
+      test: /bin/bash /tmp/mysql-healthcheck.sh
+      start_period: 10s
+      start_interval: 500ms
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    networks:
+      macemu-net:
+        ipv4_address: 10.72.0.131
+
+  oai-amf:
+    container_name: oai-amf
+    image: oaisoftwarealliance/oai-amf:v2.1.10
+    environment:
+      TZ: Europe/Paris
+    volumes:
+      - ./common/core-network/config.yaml:/openair-amf/etc/config.yaml:ro
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks:
+      macemu-net:
+        ipv4_address: 10.72.0.132
+
+  oai-smf:
+    container_name: oai-smf
+    image: oaisoftwarealliance/oai-smf:v2.1.10
+    environment:
+      TZ: Europe/Paris
+    volumes:
+      - ./common/core-network/config.yaml:/openair-smf/etc/config.yaml:ro
+    depends_on:
+      - oai-amf
+    networks:
+      macemu-net:
+        ipv4_address: 10.72.0.133
+
+  oai-upf:
+    container_name: oai-upf
+    image: oaisoftwarealliance/oai-upf:v2.1.10
+    init: true
+    privileged: true
+    cap_add:
+      - NET_ADMIN
+      - SYS_ADMIN
+    cap_drop:
+      - ALL
+    environment:
+      TZ: Europe/Paris
+    volumes:
+      - ./common/core-network/config.yaml:/openair-upf/etc/config.yaml:ro
+    depends_on:
+      - oai-smf
+    healthcheck:
+      test: /bin/bash -c "pgrep oai_upf || pgrep -f openair-upf"
+      start_period: 5s
+      start_interval: 500ms
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      macemu-net:
+        ipv4_address: 10.72.0.134
+
+  oai-ext-dn:
+    container_name: oai-ext-dn
+    image: macemu-traffic:latest
+    build:
+      context: .
+      dockerfile: Dockerfile.traffic
+    init: true
+    privileged: true
+    depends_on:
+      oai-upf:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - >-
+        ip route add 12.1.1.0/24 via 10.72.0.134 dev eth0;
+        for i in $$(seq 2 91); do
+          iptables -A INPUT -s 12.1.1.$$i -p udp -j ACCEPT;
+        done;
+        exec sleep infinity
+    healthcheck:
+      test: /bin/bash -c "ping -c 2 10.72.0.134"
+      start_period: 10s
+      start_interval: 500ms
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      macemu-net:
+        ipv4_address: 10.72.0.135
+
+  oai-gnb:
+    <<: *ran-common
+    container_name: oai-gnb
+    image: macemu-ran:latest
+    build:
+      context: ..
+      dockerfile: examples_macemu/Dockerfile.ran
+    cap_add:
+      - NET_ADMIN
+      - SYS_NICE
+    cpuset: ${MACEMU_GNB_CPUSET:-}
+    depends_on:
+      oai-ext-dn:
+        condition: service_healthy
+    volumes:
+      - ..:/oai-ran
+      - ${MACEMU_SCENARIO:-./scenarios/static-2ue}/channel.yaml:/opt/macemu/channel.yaml:ro
+      - ${MACEMU_SCENARIO:-./scenarios/static-2ue}/gnb.yaml:/opt/macemu/gnb.yaml:ro
+    command:
+      - cmake_targets/ran_build/build/nr-softmodem
+      - -O
+      - /opt/macemu/gnb.yaml
+      - --nfapi
+      - MACEMU
+      - --log_config.global_log_options
+      - level,nocolor,time
+      - --log_config.global_log_level
+      - info
+    networks:
+      macemu-net:
+        ipv4_address: 10.72.0.140
+    healthcheck:
+      test: /bin/bash -c "pgrep nr-softmodem"
+      start_period: 10s
+      start_interval: 500ms
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Template used by the runner with `docker compose run`. NODE_NUMBER and
+  # IMSI are supplied per instance, allowing any scenario size without a
+  # generated 4,000-line Compose file.
+  oai-nr-ue:
+    <<: *ran-common
+    profiles: [ue-template]
+    network_mode: service:oai-gnb
+    cpuset: ${MACEMU_UE_CPUSET:-}
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    depends_on:
+      oai-gnb:
+        condition: service_healthy
+    volumes:
+      - ..:/oai-ran
+      - ./common/ue.yaml:/opt/macemu/ue.yaml:ro
+      - ${MACEMU_SCENARIO:-./scenarios/static-2ue}/channel.yaml:/opt/macemu/channel.yaml:ro
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        : "$${NODE_NUMBER:?NODE_NUMBER is required}"
+        : "$${IMSI:?IMSI is required}"
+        exec cmake_targets/ran_build/build/nr-uesoftmodem \
+          -O /opt/macemu/ue.yaml \
+          --nfapi MACEMU \
+          --node-number "$${NODE_NUMBER}" \
+          -r 106 \
+          --numerology 1 \
+          --ue-nb-ant-rx 2 \
+          --ue-nb-ant-tx 2 \
+          --uecap_file targets/PROJECTS/GENERIC-NR-5GC/CONF/uecap_ports2.xml \
+          --uicc0.imsi "$${IMSI}" \
+          -C 3319680000 \
+          --log_config.global_log_options level,nocolor,time \
+          --log_config.global_log_level info
+
+  # Traffic-sidecar template. It shares the gNB/UE network namespace; the
+  # runner supplies the per-UE route and MGEN command after attachment.
+  ue-traffic:
+    image: macemu-traffic:latest
+    profiles: [traffic-template]
+    network_mode: service:oai-gnb
+    privileged: true
+    depends_on:
+      oai-gnb:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command: ["exec sleep infinity"]
+
+networks:
+  macemu-net:
+    driver: bridge
+    name: macemu-net
+    ipam:
+      config:
+        - subnet: 10.72.0.0/24
+    driver_opts:
+      com.docker.network.bridge.name: macemu-net

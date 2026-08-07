@@ -1,0 +1,76 @@
+#@ ues: 32
+#@ duration_s: 60
+#@ dl_mbps: 200
+#@ ul_mbps: 70
+#@ mode: throughput
+#
+# Heterogeneous CDL-B cell with static, 5 km/h, 10 km/h, and Levy-walk UEs.
+# UE IDs are interleaved across the four mobility classes.
+
+gnb:
+  tx_power_dbm: 24
+  antenna_gain_dbi: 8
+  noise_figure_db: 5
+
+ue_defaults:
+  noise_figure_db: 9
+
+srs_noise: true
+
+pathloss_models:
+  mid_cell:
+    type: fixed
+    fixed_db: 96
+
+fading_profiles:
+  cdl_b_static:
+    type: cdl
+    cdl_profile: B
+    delay_spread_ns: 300
+    doppler_hz: 0.5             # static terminal, environmental (FWA) Doppler
+  cdl_b_5kmh:
+    type: cdl
+    cdl_profile: B
+    delay_spread_ns: 300
+    doppler_hz: 16.2
+  cdl_b_10kmh:
+    type: cdl
+    cdl_profile: B
+    delay_spread_ns: 300
+    doppler_hz: 32.4
+  cdl_b_levy:
+    type: cdl
+    cdl_profile: B
+    delay_spread_ns: 300
+    doppler_hz: 16.2
+    intermittent: true          # Levy walk: heavy-tailed pauses between moves
+    pause_beta: 0.8
+    pause_min_s: 30
+    pause_max_s: 300
+    move_mean_s: 60
+    pause_doppler_hz: 0.5       # paused = static: environmental Doppler only
+
+# EM9293/Foxconn hardware-mismatch profile.
+radio_profiles:
+  em9293:
+    bler_floor: 1.2e-5
+    pucch_dtx_window_ns: 475
+    pucch_dtx_sigma_ns: 140
+
+ues:
+  - ue_ids: [0, 4, 8, 12, 16, 20, 24, 28]
+    radio_profile: em9293
+    pathloss_model: mid_cell
+    fading_profile: cdl_b_static
+  - ue_ids: [1, 5, 9, 13, 17, 21, 25, 29]
+    radio_profile: em9293
+    pathloss_model: mid_cell
+    fading_profile: cdl_b_5kmh
+  - ue_ids: [2, 6, 10, 14, 18, 22, 26, 30]
+    radio_profile: em9293
+    pathloss_model: mid_cell
+    fading_profile: cdl_b_10kmh
+  - ue_ids: [3, 7, 11, 15, 19, 23, 27, 31]
+    radio_profile: em9293
+    pathloss_model: mid_cell
+    fading_profile: cdl_b_levy

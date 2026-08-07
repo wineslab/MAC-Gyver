@@ -1,0 +1,14 @@
+FROM ubuntu:noble
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        iptables iproute2 iputils-ping iperf iperf3 python3-minimal mgen gcc libc6-dev && \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# LD_PRELOAD shim — pre-bind()s every UDP socket to $MGEN_BIND_IP so mgen
+# senders inside iperf-ueN source from the UE IP, triggering the per-UE
+# policy routing rule and traversing oaitun_ueN (the radio path). Without
+# this mgen sends with the gNB's default-route IP and bypasses the radio.
+COPY mgen_bind.c /tmp/mgen_bind.c
+RUN gcc -shared -fPIC -O2 -o /opt/libmgen_bind.so /tmp/mgen_bind.c -ldl && \
+    rm /tmp/mgen_bind.c

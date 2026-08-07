@@ -1,0 +1,49 @@
+#@ ues: 90
+#@ duration_s: 60
+#@ dl_mbps: 200
+#@ ul_mbps: 70
+#@ mode: throughput
+#
+# Scale test with 90 independent CDL-B channels and Levy-walk mobility.
+# UEs alternate 5 km/h movement with heavy-tailed quasi-static pauses.
+
+gnb:
+  tx_power_dbm: 24
+  antenna_gain_dbi: 8
+  noise_figure_db: 5
+
+ue_defaults:
+  noise_figure_db: 9
+
+srs_noise: true
+
+pathloss_models:
+  mid_cell:
+    type: fixed
+    fixed_db: 96
+
+fading_profiles:
+  cdl_b_levy:
+    type: cdl
+    cdl_profile: B
+    delay_spread_ns: 300
+    doppler_hz: 16.2            # 5 km/h at 3.5 GHz while moving
+    intermittent: true          # Levy walk: heavy-tailed pauses between moves
+    pause_beta: 0.8
+    pause_min_s: 30
+    pause_max_s: 300
+    move_mean_s: 60
+    pause_doppler_hz: 0.5       # paused = static: environmental Doppler only
+
+# EM9293/Foxconn hardware-mismatch profile.
+radio_profiles:
+  em9293:
+    bler_floor: 1.2e-5
+    pucch_dtx_window_ns: 475
+    pucch_dtx_sigma_ns: 140
+
+ues:
+  - ue_ids: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89]
+    radio_profile: em9293
+    pathloss_model: mid_cell
+    fading_profile: cdl_b_levy
