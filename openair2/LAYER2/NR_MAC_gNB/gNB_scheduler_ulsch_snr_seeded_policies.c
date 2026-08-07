@@ -3,20 +3,12 @@
  */
 
 /*!
- * \brief  ul_mcs_select policy "snr_seeded" + its outer loop.
+ * \brief  ul_mcs_select policy "snr_seeded" and its optional OLLA observer.
  *
- * Pure SNR-domain link adaptation: MCS is looked up from the per-UE
- * measured PUSCH SNR estimate (pusch_pc.avg_snr, fed on every PUSCH
- * reception) plus a per-UE outer-loop SNR offset (ul_snr_olla_db).
- *
- * The outer loop is implemented as the ul_grant_result observer
- * "snr_seeded_olla": on every initial-transmission grant result it steps
- * the offset from the CRC outcome (classic asymmetric stepping toward a
- * fixed initial-BLER target).  Select the policy AND attach its observer:
- *
- *   ul_mcs_select_policy:      "snr_seeded"
- *   ul_grant_result_observers: ["snr_seeded_olla"]
- *
+ * Pure SNR-domain link adaptation. Attach "snr_seeded_olla" as an
+ * ul_grant_result_observer to maintain a full-BWP-referenced PUSCH SNR and
+ * adapt an outer-loop offset from initial-transmission ACK/NACK results.
+ * Without the observer, the selector falls back to the raw PUSCH SNR.
  * Compared to the default BLER-window policy (nr_adapt_mcs_from_bler):
  *  - no sample starvation at scale (at N=60 UEs on 2 UL slots per TDD
  *    period, each UE gets <= 3 PUSCHes per BLER window, which the default
@@ -29,74 +21,84 @@
 #include "NR_MAC_COMMON/nr_mac.h"
 #include "NR_MAC_gNB/nr_mac_gNB.h"
 #include "LAYER2/NR_MAC_gNB/mac_proto.h"
+#include <math.h>
 
-/* Asymmetric stepping: converges to P(initial-tx NACK) = TARGET.
- * Down-step on NACK, up-step of down * target/(1-target) on ACK. */
 #define UL_SNR_OLLA_TARGET 0.10f
-#define UL_SNR_OLLA_STEP_DB 0.10f
+#define UL_SNR_OLLA_STEP_DB 0.30f
 #define UL_SNR_OLLA_MIN_DB (-20.0f)
-#define UL_SNR_OLLA_MAX_DB 20.0f
+#define UL_SNR_OLLA_MAX_DB 10.0f
 
-/* Per-UE outer-loop state, owned by this policy.  Indexed by UE->uid
- * (bounded by MAX_MOBILES_PER_GNB) and tagged with the RNTI so a recycled
- * uid from a departed UE resets instead of inheriting a stale offset.
- * Both accessors run under the scheduler lock. */
-static struct {
+typedef struct {
   rnti_t rnti;
-  float db;
-} ul_snr_olla[MAX_MOBILES_PER_GNB];
+  float snr_ref_avg;
+  float olla_db;
+  bool snr_valid;
+} snr_seeded_ue_state_t;
 
-static float *olla_for(const NR_UE_info_t *UE)
+/* Policy-owned state. The RNTI tag prevents a recycled UE uid from inheriting
+ * the previous UE's measurements. Scheduler callbacks run under the MAC
+ * scheduler lock, so no additional synchronization is required. */
+static snr_seeded_ue_state_t ue_state[MAX_MOBILES_PER_GNB];
+
+static snr_seeded_ue_state_t *state_for(const NR_UE_info_t *UE)
 {
   if (UE->uid >= MAX_MOBILES_PER_GNB)
     return NULL;
-  if (ul_snr_olla[UE->uid].rnti != UE->rnti) {
-    ul_snr_olla[UE->uid].rnti = UE->rnti;
-    ul_snr_olla[UE->uid].db = 0.0f;
-  }
-  return &ul_snr_olla[UE->uid].db;
+  snr_seeded_ue_state_t *state = &ue_state[UE->uid];
+  if (state->rnti != UE->rnti)
+    *state = (snr_seeded_ue_state_t){.rnti = UE->rnti};
+  return state;
 }
 
-/* Outer loop, driven by initial-transmission results only (retransmission
- * outcomes reflect HARQ combining, not the MCS choice). */
+static float ph_rb_factor(int mu, int rb)
+{
+  return roundf(10 * log10f(rb << mu));
+}
+
+static float width_snr_uplift_db(int ph, int mu, int w_from, int w_to)
+{
+  const float a = fmaxf(ph_rb_factor(mu, w_from), (float)ph);
+  const float b = fmaxf(ph_rb_factor(mu, w_to), (float)ph);
+  return a - b;
+}
+
 static void snr_seeded_olla_on_ul_grant_result(gNB_MAC_INST *mac, const nr_ul_grant_result_t *result)
 {
-  if (result->round != 0)
-    return;
   NR_UE_info_t *UE = find_nr_UE(&mac->UE_info, result->rnti);
   if (!UE)
     return;
-  float *op = olla_for(UE);
-  if (!op)
+  snr_seeded_ue_state_t *state = state_for(UE);
+  if (!state)
     return;
-  float o = *op;
+
+  if (result->snr_valid && result->rb_size > 0) {
+    const float snr_ref = 0.1f * result->snrx10
+                          + width_snr_uplift_db(UE->UE_sched_ctrl.ph,
+                                                UE->current_UL_BWP.scs,
+                                                result->rb_size,
+                                                UE->current_UL_BWP.BWPSize);
+    if (state->snr_valid)
+      state->snr_ref_avg = 0.975f * state->snr_ref_avg + 0.025f * snr_ref;
+    else
+      state->snr_ref_avg = snr_ref;
+    state->snr_valid = true;
+  }
+
+  if (result->round != 0)
+    return;
   if (result->crc_ok)
-    o += UL_SNR_OLLA_STEP_DB * UL_SNR_OLLA_TARGET / (1.0f - UL_SNR_OLLA_TARGET);
+    state->olla_db += UL_SNR_OLLA_STEP_DB * UL_SNR_OLLA_TARGET / (1.0f - UL_SNR_OLLA_TARGET);
   else
-    o -= UL_SNR_OLLA_STEP_DB;
-  if (o < UL_SNR_OLLA_MIN_DB) o = UL_SNR_OLLA_MIN_DB;
-  if (o > UL_SNR_OLLA_MAX_DB) o = UL_SNR_OLLA_MAX_DB;
-  *op = o;
+    state->olla_db -= UL_SNR_OLLA_STEP_DB;
+  if (state->olla_db < UL_SNR_OLLA_MIN_DB)
+    state->olla_db = UL_SNR_OLLA_MIN_DB;
+  if (state->olla_db > UL_SNR_OLLA_MAX_DB)
+    state->olla_db = UL_SNR_OLLA_MAX_DB;
 }
 SCHED_REGISTRY_ADD(ul_grant_result_observer, snr_seeded_olla, snr_seeded_olla_on_ul_grant_result);
 
 void nr_ul_mcs_select_snr_seeded(const gNB_MAC_INST *mac, nr_ul_candidate_t *candidates, int n_candidates)
 {
-  /* One-time pairing check: without the snr_seeded_olla observer the
-   * offset never adapts and link adaptation silently runs open-loop. */
-  static bool pairing_checked = false;
-  if (!pairing_checked) {
-    pairing_checked = true;
-    const nr_ul_grant_result_observer_fn olla = ul_grant_result_observer_lookup("snr_seeded_olla");
-    bool attached = false;
-    for (int i = 0; i < mac->n_ul_grant_result_observers; i++)
-      attached |= mac->ul_grant_result_observers[i] == olla;
-    if (!attached)
-      LOG_W(NR_MAC,
-            "ul_mcs_select \"snr_seeded\" without \"snr_seeded_olla\" in "
-            "ul_grant_result_observers: outer loop disabled, MCS follows raw SNR only\n");
-  }
-
   const NR_bler_options_t *bo = &mac->ul_bler;
   FOR_EACH_CANDIDATE(cand, candidates, n_candidates)
   {
@@ -106,8 +108,12 @@ void nr_ul_mcs_select_snr_seeded(const gNB_MAC_INST *mac, nr_ul_candidate_t *can
     if (cand->is_retx) {
       mcs = cand->current_mcs;
     } else {
-      const float *op = olla_for(cand->UE);
-      const int olla_x10 = op ? (int)(*op * 10.0f) : 0;
+      snr_seeded_ue_state_t *state = state_for(cand->UE);
+      const int olla_x10 = state ? (int)(state->olla_db * 10.0f) : 0;
+      if (state && state->snr_valid) {
+        cand->snrx10 = (int)(state->snr_ref_avg * 10.0f);
+        cand->snr_ref_rb_size = cand->bwp_size;
+      }
       mcs = get_mcs_from_SINRx10(cand->mcs_table, cand->snrx10 + olla_x10, cand->sched_pusch.nrOfLayers);
       mcs = max(bo->min_mcs, min(bo->max_mcs, min(cand->max_mcs, mcs)));
     }

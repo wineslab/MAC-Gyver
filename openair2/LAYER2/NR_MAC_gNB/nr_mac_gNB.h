@@ -1068,6 +1068,7 @@ struct nr_ul_candidate {
   int ph; ///< power headroom
   int pcmax; ///< configured max TX power
   int snrx10; ///< PUSCH SINR × 10 (for SINR-based MCS in harq_round_max==1)
+  uint16_t snr_ref_rb_size; ///< RB width represented by snrx10; 0 means a raw measurement
 
   bool skipped; ///< true if dropped by TDA/beam select (skip in downstream stages)
   bool scheduled; ///< true if accepted by the RB-allocation policy
@@ -1209,6 +1210,8 @@ typedef struct {
   uint32_t padding_bytes;
   uint16_t rb_size;
   uint8_t mcs;
+  int snrx10;
+  bool snr_valid;
   bool requested_by_dapp;
 } nr_ul_grant_result_t;
 

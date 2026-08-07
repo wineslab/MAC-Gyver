@@ -956,14 +956,18 @@ static void _nr_rx_sdu(const module_id_t gnb_mod_idP,
       return;
     }
 
+    int pusch_snrx10 = 0;
+    bool pusch_snr_valid = false;
+
     // if not missed detection (10dB threshold for now)
     if (rssi > 0) {
       int txpower_calc = UE_scheduling_control->ul_harq_processes[harq_pid].sched_pusch.phr_txpower_calc;
       UE->mac_stats.deltaMCS = txpower_calc;
       UE->mac_stats.NPRB = UE_scheduling_control->ul_harq_processes[harq_pid].sched_pusch.rbSize;
 
-      int pusch_snrx10 = ul_cqi * 5 - 640 - txpower_calc * 10; // TODO don't log T?
-      if (ul_cqi != 0xff)
+      pusch_snrx10 = ul_cqi * 5 - 640 - txpower_calc * 10; // TODO don't log T?
+      pusch_snr_valid = ul_cqi != 0xff;
+      if (pusch_snr_valid)
         nr_mac_pc_snr(&UE_scheduling_control->pusch_pc, pusch_snrx10, rssi);
 
       if (timing_advance != 0xffff)
@@ -1034,6 +1038,8 @@ static void _nr_rx_sdu(const module_id_t gnb_mod_idP,
           .padding_bytes = pdu_summary.padding_bytes,
           .rb_size = harq->sched_pusch.rbSize,
           .mcs = harq->sched_pusch.mcs,
+          .snrx10 = pusch_snrx10,
+          .snr_valid = pusch_snr_valid,
           .requested_by_dapp = harq->requested_by_dapp,
       };
       for (int oi = 0; oi < gNB_mac->n_ul_grant_result_observers; oi++)

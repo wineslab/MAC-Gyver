@@ -49,6 +49,40 @@
 #include "utils.h"
 #include <openair2/UTIL/OPT/opt.h>
 
+static float freqsel_ph_rb_factor(int mu, int rb)
+{
+  return roundf(10 * log10f(rb << mu));
+}
+
+static float freqsel_width_snr_uplift_db(int ph, int mu, int w_from, int w_to)
+{
+  const float a = fmaxf(freqsel_ph_rb_factor(mu, w_from), (float)ph);
+  const float b = fmaxf(freqsel_ph_rb_factor(mu, w_to), (float)ph);
+  return a - b;
+}
+
+/* Translate an SNR-derived MCS from its reference width to the allocator's
+ * final grant width while preserving the selector's outer-loop bias. */
+static uint8_t freqsel_width_adjusted_mcs(const nr_ul_sched_params_t *params,
+                                          const nr_ul_candidate_t *cand,
+                                          uint16_t rb_size,
+                                          uint8_t mcs)
+{
+  if (cand->snr_ref_rb_size == 0 || rb_size == 0 || cand->snr_ref_rb_size == rb_size)
+    return mcs;
+  const int layers = cand->sched_pusch.nrOfLayers > 0 ? cand->sched_pusch.nrOfLayers : 1;
+  const int width_delta_x10 =
+      (int)lroundf(10.0f * freqsel_width_snr_uplift_db(cand->ph,
+                                                       cand->UE->current_UL_BWP.scs,
+                                                       cand->snr_ref_rb_size,
+                                                       rb_size));
+  const int mcs_at_ref = get_mcs_from_SINRx10(cand->mcs_table, cand->snrx10, layers);
+  const int mcs_at_width = get_mcs_from_SINRx10(cand->mcs_table, cand->snrx10 + width_delta_x10, layers);
+  const int max_mcs_table = (cand->mcs_table == 0 || cand->mcs_table == 2) ? 28 : 27;
+  const int adjusted = (int)mcs + mcs_at_width - mcs_at_ref;
+  return max(params->bler_opts->min_mcs, min(min(cand->max_mcs, max_mcs_table), adjusted));
+}
+
 static int compare_ul_pf_rb_ptrs(const void *a, const void *b)
 {
   const nr_ul_candidate_t *ca = *(const nr_ul_candidate_t *const *)a;
@@ -299,7 +333,8 @@ int nr_ul_freqsel_dp(const nr_ul_sched_params_t *params, nr_ul_candidate_t *cand
     int block_len = find_largest_free_block(vrb_map, cand->alloc_slbitmap, cand->bwp_start, cand->bwp_size, &rbStart);
     if (block_len < min_rb)
       continue;
-    COMMIT_UL_ALLOC(params, cand, rbStart, min_rb, cand->sched_pusch.mcs, n_scheduled);
+    uint8_t mcs_inactive = freqsel_width_adjusted_mcs(params, cand, min_rb, cand->sched_pusch.mcs);
+    COMMIT_UL_ALLOC(params, cand, rbStart, min_rb, mcs_inactive, n_scheduled);
   }
 
   /* Phase 3: per new-data UE, the max expected-rate window at fair-share
@@ -416,6 +451,7 @@ int nr_ul_freqsel_dp(const nr_ul_sched_params_t *params, nr_ul_candidate_t *cand
       }
     }
     uint16_t final_rbSize = compute_rb_size_for_data(params, cand, use_mcs, rbSize);
+    use_mcs = freqsel_width_adjusted_mcs(params, cand, final_rbSize, use_mcs);
     COMMIT_UL_ALLOC(params, cand, intervals[i].start, final_rbSize, use_mcs, n_scheduled);
   }
 
@@ -441,6 +477,7 @@ int nr_ul_freqsel_dp(const nr_ul_sched_params_t *params, nr_ul_candidate_t *cand
       }
     }
     uint16_t final_rbSize = compute_rb_size_for_data(params, cand, use_mcs, rbSize);
+    use_mcs = freqsel_width_adjusted_mcs(params, cand, final_rbSize, use_mcs);
     COMMIT_UL_ALLOC(params, cand, rbStart, final_rbSize, use_mcs, n_scheduled);
   }
 
@@ -792,7 +829,7 @@ int nr_ul_freqsel_refined(const nr_ul_sched_params_t *params, nr_ul_candidate_t 
     const int block_len = find_largest_free_block(vrb_map, cand->alloc_slbitmap, cand->bwp_start, cand->bwp_size, &rb_start);
     if (block_len < min_rb)
       continue;
-    const uint8_t mcs = cand->sched_pusch.mcs;
+    const uint8_t mcs = freqsel_width_adjusted_mcs(params, cand, min_rb, cand->sched_pusch.mcs);
     COMMIT_UL_ALLOC(params, cand, rb_start, min_rb, mcs, n_scheduled);
   }
 
@@ -825,6 +862,7 @@ int nr_ul_freqsel_refined(const nr_ul_sched_params_t *params, nr_ul_candidate_t 
         }
       }
       const uint16_t final_rb_size = compute_rb_size_for_data(params, cand, use_mcs, rb_size);
+      use_mcs = freqsel_width_adjusted_mcs(params, cand, final_rb_size, use_mcs);
       const int bwp_rel_start = allocs[j].abs_start - cand->bwp_start;
       COMMIT_UL_ALLOC(params, cand, bwp_rel_start, final_rb_size, use_mcs, n_scheduled);
     }
@@ -850,6 +888,7 @@ int nr_ul_freqsel_refined(const nr_ul_sched_params_t *params, nr_ul_candidate_t 
       }
     }
     const uint16_t final_rb_size = compute_rb_size_for_data(params, cand, use_mcs, rb_size);
+    use_mcs = freqsel_width_adjusted_mcs(params, cand, final_rb_size, use_mcs);
     COMMIT_UL_ALLOC(params, cand, rb_start, final_rb_size, use_mcs, n_scheduled);
   }
 
