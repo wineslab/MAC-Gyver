@@ -1815,6 +1815,7 @@ add_executable(nr-softmodem
   ${PHY_INTERFACE_DIR}/queue_t.c
   ${OPENAIR1_DIR}/PHY/TOOLS/phy_scope_interface.c
   ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_gnb.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_oracle_policy.c
   ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_transport.c
   ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_channel.c
   ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_channel_yaml.c

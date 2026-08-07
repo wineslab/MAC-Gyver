@@ -410,15 +410,10 @@ bool macemu_channel_block_error(uint8_t ue_id, bool is_downlink,
  * when no channel model is configured. */
 double macemu_channel_get_dl_snr_db(uint8_t ue_id);
 
-/* Genie UL MCS oracle: highest MCS whose true-channel first-TX BLER <=
- * bler_target for this grant, using the same SNR_eff/Richards model as
- * macemu_channel_block_error at the UE's real PC-loop tx power.  Backs the
- * "macemu_genie" ul_mcs_select policy (macemu_sched_policies.c). */
-uint8_t macemu_channel_ul_genie_mcs(uint8_t ue_id, double time_s,
-                                    uint16_t start_prb, uint16_t num_prbs,
-                                    double ul_tx_power_dbm, uint8_t mcs_table,
-                                    uint8_t ul_n_layers, uint8_t ul_tpmi,
-                                    double bler_target);
+/* Highest MCS whose true-channel first-TX BLER meets bler_target at the UE's
+ * last real UL operating point. Returns -1 before the first PUSCH. */
+int macemu_channel_get_ul_oracle_mcs(uint8_t ue_id, double time_s,
+                                     uint8_t mcs_table, double bler_target);
 
 /* Control-plane error: PUCCH F0 DTX at the gNB detector for one HARQ
  * feedback occasion (1 = feedback lost, 0 = detected). The caller injects

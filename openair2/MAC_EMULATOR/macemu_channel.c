@@ -119,6 +119,18 @@ macemu_channel_state_t macemu_chan = {
   .bler_params_dir_ul = "openair2/MAC_EMULATOR/bler_curves/ul",
 };
 
+/* Most recent real UL operating point per UE. This is deliberately emulator
+ * state: the macemu_oracle scheduler policy reads it as perfect knowledge. */
+typedef struct {
+  bool valid;
+  double tx_power_dbm;
+  uint16_t start_prb;
+  uint16_t num_prbs;
+  uint8_t n_layers;
+  uint8_t tpmi;
+} macemu_ul_operating_point_t;
+static macemu_ul_operating_point_t macemu_last_ul_grant[MACEMU_MAX_UES];
+
 /* ---- Tap profile lookup ---- */
 
 const macemu_tap_profile_t *macemu_find_tap_profile(const char *name)
@@ -529,6 +541,7 @@ int macemu_channel_init(const char *yaml_path)
 {
   memset(macemu_chan.ue_channels, 0, sizeof(macemu_chan.ue_channels));
   memset(macemu_chan.ue_faders, 0, sizeof(macemu_chan.ue_faders));
+  memset(macemu_last_ul_grant, 0, sizeof(macemu_last_ul_grant));
   macemu_chan.num_pl_models = 0;
   macemu_chan.num_fading_profiles = 0;
   /* Default reciprocity_alpha = 1.0 (perfect calibration). YAML may override. */
@@ -2553,6 +2566,17 @@ bool macemu_channel_block_error(uint8_t ue_id, bool is_downlink,
   if (!macemu_chan.initialized || ue_id >= MACEMU_MAX_UES)
     return false;
 
+  if (!is_downlink) {
+    macemu_last_ul_grant[ue_id] = (macemu_ul_operating_point_t){
+        .valid = true,
+        .tx_power_dbm = ul_tx_power_dbm,
+        .start_prb = start_prb,
+        .num_prbs = num_prbs,
+        .n_layers = ul_n_layers,
+        .tpmi = ul_tpmi,
+    };
+  }
+
   const macemu_ue_channel_t *ue = &macemu_chan.ue_channels[ue_id];
   if (!ue->has_channel)
     return false;
@@ -2747,26 +2771,24 @@ chase_and_bler:
   return error;
 }
 
-/* Genie UL MCS oracle: the highest MCS whose true-channel first-transmission
- * BLER <= bler_target for THIS grant, computed with the exact SNR_eff and
- * Richards model macemu_channel_block_error uses to decide real UL TBs — same
- * per-RB channel, MIMO/SIMO post-MMSE combining, and EESM.  ul_tx_power_dbm is
- * the UE's real power-control transmit power (so this is "best MCS at <=13%
- * BLER under the existing PC loop"); no HARQ chase or radio-profile
- * displacement (a synthesized measurement).  Returns 0 if even MCS 0 exceeds
- * the target; MACEMU_MAX_MCS-1 when the UE has no channel model. */
-uint8_t macemu_channel_ul_genie_mcs(uint8_t ue_id, double time_s,
-                                    uint16_t start_prb, uint16_t num_prbs,
-                                    double ul_tx_power_dbm, uint8_t mcs_table,
-                                    uint8_t ul_n_layers, uint8_t ul_tpmi,
-                                    double bler_target)
+/* Highest MCS whose true-channel first-transmission BLER meets bler_target at
+ * the UE's last real UL operating point. Returns -1 before the first PUSCH. */
+int macemu_channel_get_ul_oracle_mcs(uint8_t ue_id, double time_s,
+                                     uint8_t mcs_table, double bler_target)
 {
   time_s = macemu_warp_time(ue_id, time_s);
-  if (!macemu_chan.initialized || ue_id >= MACEMU_MAX_UES)
-    return MACEMU_MAX_MCS - 1;
+  if (!macemu_chan.initialized || ue_id >= MACEMU_MAX_UES || !macemu_last_ul_grant[ue_id].valid)
+    return -1;
   const macemu_ue_channel_t *ue = &macemu_chan.ue_channels[ue_id];
   if (!ue->has_channel)
     return MACEMU_MAX_MCS - 1;
+
+  const macemu_ul_operating_point_t *operating_point = &macemu_last_ul_grant[ue_id];
+  const uint16_t start_prb = operating_point->start_prb;
+  const uint16_t num_prbs = operating_point->num_prbs;
+  const double ul_tx_power_dbm = operating_point->tx_power_dbm;
+  const uint8_t ul_n_layers = operating_point->n_layers;
+  const uint8_t ul_tpmi = operating_point->tpmi;
 
   const int dir = MACEMU_DIR_UL;
   if (mcs_table >= MACEMU_MAX_MCS_TABLES || !macemu_chan.bler_params_loaded[dir][mcs_table])
@@ -2820,7 +2842,7 @@ uint8_t macemu_channel_ul_genie_mcs(uint8_t ue_id, double time_s,
     }
 
     if (richards_bler(snr_eff_db, rp) <= bler_target)
-      return (uint8_t)mcs;
+      return mcs;
   }
   return 0;
 }

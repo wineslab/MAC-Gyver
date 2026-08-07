@@ -14,6 +14,7 @@
 #include "macemu_transport.h"
 #include "macemu_channel.h"
 #include "macemu_bler_worker.h"
+#include "macemu_gnb.h"
 
 #include <pthread.h>
 #include <sched.h>
@@ -53,10 +54,10 @@ static slot_t gnb_current_slot = 0;
 static uint64_t gnb_monotonic_slots = 0;
 static double gnb_slot_duration_s = 0.0005; /* default 30kHz SCS, updated at thread start */
 
-/* Last real PUSCH TX power per UE (from the UE power-control loop), captured at
- * decode; the genie UL MCS oracle reuses it as this UE's operating power. */
-static int16_t macemu_last_ul_txpower_dbm[MACEMU_MAX_UES];
-static bool macemu_ul_txpower_seen[MACEMU_MAX_UES];
+double macemu_gnb_get_time_s(void)
+{
+  return gnb_monotonic_slots * gnb_slot_duration_s;
+}
 
 /* Control-plane (PUCCH F0) DTX model. macemu synthesizes DL ACK/NACK
  * gNB-side (no PHY / real PUCCH), so a feedback occasion the gNB detector
@@ -177,7 +178,7 @@ static int parse_rar_rapid(const uint8_t *pdu, uint32_t len)
 
 /* ---- RNTI <-> UE ID routing ---- */
 
-static int rnti_to_ue_id(uint16_t rnti)
+int macemu_gnb_get_ue_id(uint16_t rnti)
 {
   for (int i = 0; i < MACEMU_MAX_UES; i++) {
     if (rnti_map[i].active && rnti_map[i].rnti == rnti)
@@ -221,30 +222,6 @@ static void rnti_map_add(uint16_t rnti, uint8_t ue_id)
     }
   }
   LOG_E(MAC, "[MACEMU] RNTI map full, cannot add 0x%04x\n", rnti);
-}
-
-/* Genie UL MCS bridge for the "macemu_genie" ul_mcs_select policy.  Maps
- * rnti->ue_id and the slot clock onto the true-channel oracle, using the UE's
- * last real PC-loop TX power as its operating power, and returns the highest
- * MCS whose predicted BLER <= bler_target (config: genie_bler_target).
- * Returns -1 when the UE is unmapped, so the caller keeps its
- * pipeline-selected MCS. */
-int macemu_gnb_genie_ul_mcs(uint16_t rnti, uint16_t rb_start, uint16_t rb_size,
-                            uint8_t mcs_table, uint8_t n_layers, uint8_t tpmi,
-                            double bler_target)
-{
-  const int ue_id = rnti_to_ue_id(rnti);
-  if (ue_id < 0 || ue_id >= MACEMU_MAX_UES)
-    return -1;
-  /* Use the UE's most recent real PUSCH power; before the first UL TB, fall back
-   * to the no-PC reference so the very first grants are not left un-adapted. */
-  const double tx_power_dbm = macemu_ul_txpower_seen[ue_id]
-                                  ? (double)macemu_last_ul_txpower_dbm[ue_id]
-                                  : 23.0;
-  const double time_s = gnb_monotonic_slots * gnb_slot_duration_s;
-  return (int)macemu_channel_ul_genie_mcs((uint8_t)ue_id, time_s, rb_start, rb_size,
-                                          tx_power_dbm, mcs_table, n_layers, tpmi,
-                                          bler_target);
 }
 
 /* ---- DL path: extract from sched_rsp and send to UEs ---- */
@@ -321,7 +298,7 @@ static void macemu_gnb_send_dci(frame_t frame, slot_t slot,
      * - Known RNTI (in rnti_map): send to mapped UE
      * - Unknown RNTI in CORESET0 (common SS): broadcast (could be RA-RNTI)
      * - Unknown RNTI in UE-specific CORESET: drop (stale UE context) */
-    int ue_id = rnti_to_ue_id(dci->RNTI);
+    int ue_id = macemu_gnb_get_ue_id(dci->RNTI);
     if (dci->RNTI == 0xFFFF || dci->RNTI == 0xFFFE) {
       msg.hdr.ue_id = MACEMU_UE_ID_BROADCAST;
       send_to_ue(MACEMU_UE_ID_BROADCAST, &msg, sizeof(msg));
@@ -385,7 +362,7 @@ static void macemu_gnb_send_pdsch(frame_t frame, slot_t slot,
    * parse the RAPID out of the MAC PDU and unicast to the originating UE.
    * This prevents other UEs at the same RO from decoding someone else's
    * RAR and failing contention resolution on the mismatch. */
-  int ue_id = rnti_to_ue_id(pdsch->rnti);
+  int ue_id = macemu_gnb_get_ue_id(pdsch->rnti);
   if (pdsch->rnti == 0xFFFF /* SI-RNTI */) {
     msg->hdr.ue_id = MACEMU_UE_ID_BROADCAST;
     send_to_ue(MACEMU_UE_ID_BROADCAST, buf, total);
@@ -434,7 +411,7 @@ static struct {
 static void macemu_gnb_send_srs_config(frame_t frame, slot_t slot,
                                        const nfapi_nr_srs_pdu_t *srs)
 {
-  int ue_id = rnti_to_ue_id(srs->rnti);
+  int ue_id = macemu_gnb_get_ue_id(srs->rnti);
   if (ue_id < 0) {
     LOG_D(MAC, "[MACEMU] SRS config: no UE for RNTI 0x%04x, skipping\n", srs->rnti);
     return;
@@ -806,7 +783,7 @@ static void macemu_gnb_send_csi_rs(frame_t frame, slot_t slot,
         || !UE->sc_info.csi_MeasConfig->csi_ReportConfigToAddModList)
       continue;
 
-    int ue_id = rnti_to_ue_id(UE->rnti);
+    int ue_id = macemu_gnb_get_ue_id(UE->rnti);
     if (ue_id < 0)
       continue; /* RNTI not yet mapped — UE still in RA */
     if (n_items >= MACEMU_MAX_UES)
@@ -1081,10 +1058,6 @@ static void macemu_gnb_deliver_pusch(NR_IF_Module_t *if_inst,
     ul_n_layers = uharq->sched_pusch.nrOfLayers > 0 ? uharq->sched_pusch.nrOfLayers : 1;
     /* TPMI is int (can be -1 = "not set"); clamp to non-negative. */
     ul_tpmi = uharq->sched_pusch.tpmi > 0 ? (uint8_t)uharq->sched_pusch.tpmi : 0;
-  }
-  if (msg->hdr.ue_id < MACEMU_MAX_UES) {
-    macemu_last_ul_txpower_dbm[msg->hdr.ue_id] = msg->tx_power;
-    macemu_ul_txpower_seen[msg->hdr.ue_id] = true;
   }
   bool ul_error = macemu_channel_block_error(msg->hdr.ue_id, false,
                                              msg->mcs, ul_mcs_table,
@@ -1412,7 +1385,7 @@ static void macemu_gnb_pump_ul_feedback(NR_IF_Module_t *if_inst)
 
   UE_iterator(mac->UE_info.connected_ue_list, UE) {
     NR_UE_sched_ctrl_t *sched_ctrl = &UE->UE_sched_ctrl;
-    const int ue_id = rnti_to_ue_id(UE->rnti);
+    const int ue_id = macemu_gnb_get_ue_id(UE->rnti);
     if (ue_id < 0 || ue_id >= MACEMU_MAX_UES)
       continue;
 
@@ -1530,7 +1503,7 @@ static void macemu_gnb_ack_dl_harq(void)
     /* Pass 2: ACK or NACK collected PIDs based on channel model.
      * Channel model decides per-TB whether the UE received the PDSCH.
      * NACKs trigger retransmission and drive BLER-based MCS adaptation. */
-    int ue_id = rnti_to_ue_id(UE->rnti);
+    int ue_id = macemu_gnb_get_ue_id(UE->rnti);
     int n_nack = 0;
 
     for (int i = 0; i < n_ack; i++) {

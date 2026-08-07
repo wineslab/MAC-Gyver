@@ -1,0 +1,38 @@
+#@ ues: 16
+#@ duration_s: 60
+#@ dl_mbps: 60
+#@ ul_mbps: 24
+#@ mode: throughput
+#
+# Oracle-policy variant of the twin-validated TDLC300 SISO scenario.
+
+gnb:
+  tx_power_dbm: 24
+  antenna_gain_dbi: 8
+  noise_figure_db: 5
+
+ue_defaults:
+  noise_figure_db: 9
+
+pathloss_models:
+  mid_cell:
+    type: fixed
+    fixed_db: 96
+
+fading_profiles:
+  c300_5kmh:
+    type: tdl
+    tap_profile: TDLC300
+    doppler_hz: 16.2
+
+radio_profiles:
+  em9293:
+    bler_floor: 1.2e-5
+    pucch_dtx_window_ns: 475
+    pucch_dtx_sigma_ns: 140
+
+ues:
+  - ue_ids: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    radio_profile: em9293
+    pathloss_model: mid_cell
+    fading_profile: c300_5kmh

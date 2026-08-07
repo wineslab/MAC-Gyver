@@ -114,6 +114,15 @@ The equivalent low-level scenario selector is `MACEMU_SCENARIO`, relative to
 this directory. For example, the launcher ultimately invokes Compose with
 `MACEMU_SCENARIO=./scenarios/static-2ue`.
 
+The optional `macemu_oracle` UL MCS policy provides a true-channel upper bound
+for link-adaptation studies. It selects the highest MCS whose predicted
+first-transmission BLER meets the configured UL BLER upper target. The oracle
+uses each UE's last transmitted grant geometry and current emulated channel:
+
+```yaml
+ul_mcs_select_policy: "macemu_oracle"
+```
+
 The launcher discovers the CPUs available to Docker and divides them into
 disjoint system/core-network, gNB, and UE pools. UEs are assigned round-robin
 within the UE pool, while the slot clock and BLER worker remain in the gNB
@@ -138,5 +147,6 @@ username, node address, or hard-coded CPU assignment.
 | `mixed-mobility-32ue` | 32 | Four interleaved mobility classes |
 | `levy-90ue` | 90 | Full-scale intermittent mobility |
 | `tdl-c300-siso-16ue` | 16 | TDL-C300 on a 1x1 cell |
+| `tdl-c300-siso-16ue-oracle` | 16 | Same TDL-C300 cell with true-channel UL MCS selection |
 | `tdl-etu-siso-12ue` | 12 | ETU on a 1x1 cell |
 | `walkaway-4ue` | 4 | Four 120-second coverage-loss and fresh-attachment cycles |
