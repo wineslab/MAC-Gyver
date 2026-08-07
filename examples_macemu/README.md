@@ -71,10 +71,12 @@ examples_macemu/run.sh run static-2ue
 
 The launcher selects the adjacent `channel.yaml` and `gnb.yaml`, starts the
 core network and gNB, starts the number of UEs declared by `#@ ues` at
-one-second intervals, and waits for every UE tunnel interface. The `run`
-action then invokes `mgen.sh`, which offers bidirectional UDP traffic at the
-aggregate `#@ dl_mbps` and `#@ ul_mbps` rates. Each aggregate rate is divided
-evenly across the declared UEs.
+one-second intervals, and waits for every UE tunnel interface. For a
+`throughput` scenario, the `run` action invokes `mgen.sh`, which offers
+bidirectional UDP traffic at the aggregate `#@ dl_mbps` and `#@ ul_mbps`
+rates. Each aggregate rate is divided evenly across the declared UEs. A
+`recovery` scenario instead watches deliberate RRC-IDLE process exits and
+verifies that Docker restarts and reattaches every UE.
 
 After the warmup and measurement windows, results are written under
 `examples_macemu/results/<scenario>-<UTC timestamp>/`:
@@ -86,6 +88,12 @@ After the warmup and measurement windows, results are written under
 - `gnb.log`, `upf.log`, `git_commit.txt`, and `git_status.txt` record the
   runtime logs and source state. A gNB exit or UPF session/PFCP failure marks
   the experiment invalid while retaining these artifacts for diagnosis.
+
+Recovery scenarios use the same result directory layout, with restart and
+reattachment counts in `summary.csv` and `per_ue.csv`, plus one log per UE.
+The recovery harness restarts stopped UE containers in round-robin order at
+one-second intervals. Throughput scenarios leave restart disabled so a UE
+crash cannot be hidden.
 
 The stack is torn down after `run`, including when validation fails. To bring up the same radio
 scenario without running traffic or automatically stopping it, use:
@@ -131,3 +139,4 @@ username, node address, or hard-coded CPU assignment.
 | `levy-90ue` | 90 | Full-scale intermittent mobility |
 | `tdl-c300-siso-16ue` | 16 | TDL-C300 on a 1x1 cell |
 | `tdl-etu-siso-12ue` | 12 | ETU on a 1x1 cell |
+| `walkaway-4ue` | 4 | Four 120-second coverage-loss and fresh-attachment cycles |

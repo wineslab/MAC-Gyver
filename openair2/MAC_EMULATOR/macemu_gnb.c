@@ -188,13 +188,27 @@ static int rnti_to_ue_id(uint16_t rnti)
 
 static void rnti_map_add(uint16_t rnti, uint8_t ue_id)
 {
-  /* update existing or find free slot */
+  /* Update an existing RNTI first. */
   for (int i = 0; i < MACEMU_MAX_UES; i++) {
     if (rnti_map[i].active && rnti_map[i].rnti == rnti) {
       rnti_map[i].ue_id = ue_id;
       return;
     }
   }
+
+  /* A restarted emulator process represents the same physical UE but obtains
+   * a new RNTI.  Retire its old route instead of consuming another table
+   * entry on every fresh attachment. */
+  for (int i = 0; i < MACEMU_MAX_UES; i++) {
+    if (rnti_map[i].active && rnti_map[i].ue_id == ue_id) {
+      LOG_D(MAC, "[MACEMU] UE %d RNTI remapped 0x%04x -> 0x%04x\n",
+            ue_id, rnti_map[i].rnti, rnti);
+      rnti_map[i].rnti = rnti;
+      return;
+    }
+  }
+
+  /* First attachment for this emulated UE: allocate a route. */
   for (int i = 0; i < MACEMU_MAX_UES; i++) {
     if (!rnti_map[i].active) {
       rnti_map[i].rnti = rnti;
@@ -552,9 +566,6 @@ static void macemu_gnb_handle_srs(NR_IF_Module_t *if_inst,
 {
   const macemu_ul_srs_t *msg = (const macemu_ul_srs_t *)buf;
   uint8_t ue_id = msg->hdr.ue_id;
-
-  if (msg->rnti != 0)
-    rnti_map_add(msg->rnti, ue_id);
 
   /* Look up pre-computed SRS data for this UE */
   if (ue_id >= MACEMU_MAX_UES || !gnb_srs_config[ue_id].valid) {
@@ -978,6 +989,7 @@ static void macemu_gnb_handle_prach(NR_IF_Module_t *if_inst,
 typedef struct {
   uint8_t *buf; /* malloc'd copy of the datagram; NULL = empty slot */
   int len;
+  uint16_t rnti;
 } macemu_ul_pending_t;
 static macemu_ul_pending_t macemu_ul_pending[MACEMU_MAX_UES][NR_MAX_HARQ_PROCESSES];
 
@@ -989,15 +1001,17 @@ static void macemu_gnb_handle_pusch(NR_IF_Module_t *if_inst,
 {
   const macemu_ul_data_t *msg = (const macemu_ul_data_t *)buf;
 
-  /* Register RNTI -> UE ID mapping (learned from UE's PUSCH) */
-  if (msg->rnti != 0)
-    rnti_map_add(msg->rnti, msg->hdr.ue_id);
-
   if (msg->hdr.ue_id >= MACEMU_MAX_UES || msg->harq_id >= NR_MAX_HARQ_PROCESSES) {
     LOG_W(MAC, "[MACEMU] UL data with bad ue_id %d / harq_id %d, dropping\n",
           msg->hdr.ue_id, msg->harq_id);
     return;
   }
+
+  /* Msg3 is the authoritative point at which a fresh random-access attempt
+   * claims this emulator UE ID.  Connected PUSCH and SRS from an old context
+   * must not restore a route retired by a later attachment. */
+  if (msg->rnti != 0 && find_ra_UE(&RC.nrmac[0]->UE_info, msg->rnti))
+    rnti_map_add(msg->rnti, msg->hdr.ue_id);
 
   /* RA traffic (Msg3 on a TC-RNTI not yet in the connected list) does not go
    * through feedback_ul_harq ordering — deliver it straight away. */
@@ -1020,6 +1034,7 @@ static void macemu_gnb_handle_pusch(NR_IF_Module_t *if_inst,
   AssertFatal(slot->buf != NULL, "[MACEMU] UL pending malloc(%d) failed\n", len);
   memcpy(slot->buf, buf, len);
   slot->len = len;
+  slot->rnti = msg->rnti;
 }
 
 static void macemu_gnb_deliver_pusch(NR_IF_Module_t *if_inst,
@@ -1342,29 +1357,20 @@ static struct {
   bool     tracked[MAX_UL_HARQ_PIDS];
 } ul_drain_track[MACEMU_MAX_UES];
 
-static int gnb_total_ul_synth_crcfail = 0;
+static int gnb_total_ul_synth_dtx = 0;
 
-/* Deliver a synthetic CRC-failure indication for a scheduled PUSCH that never
- * arrived (UDP loss / timing race).  Same shape as a received-but-corrupt TB:
- * the stock feedback path NACKs the head of the queue and schedules a
- * retransmission — the UE still holds the TB, so the data is recovered. */
-static void macemu_gnb_synth_crcfail(NR_IF_Module_t *if_inst, NR_UE_info_t *UE, int pid)
+/* Deliver a DTX indication for a scheduled PUSCH that never arrived (UDP loss
+ * or a vanished UE process).  Unknown CQI, zero RSSI, and invalid timing
+ * advance distinguish absence from a received-but-corrupt TB.  The stock MAC
+ * then NACKs the HARQ process and, after consecutive DTX, releases the stale
+ * UE context through its normal UL-failure path. */
+static void macemu_gnb_synth_dtx(NR_IF_Module_t *if_inst, NR_UE_info_t *UE, int pid)
 {
-  const int ue_id = rnti_to_ue_id(UE->rnti);
-  const NR_UE_ul_harq_t *harq = &UE->UE_sched_ctrl.ul_harq_processes[pid];
-
   NR_UL_IND_t ul_ind = {0};
   ul_ind.module_id = 0;
   ul_ind.CC_id = 0;
   ul_ind.frame = gnb_current_frame;
   ul_ind.slot = gnb_current_slot;
-
-  double ul_snr_db = -20.0;
-  if (ue_id >= 0 && ue_id < MACEMU_MAX_UES && macemu_ul_txpower_seen[ue_id])
-    ul_snr_db = macemu_channel_get_ul_snr_db((uint8_t)ue_id,
-                                             (double)macemu_last_ul_txpower_dbm[ue_id],
-                                             harq->sched_pusch.rbSize > 0 ? harq->sched_pusch.rbSize : 1);
-  const uint8_t ul_cqi = macemu_snr_to_ul_cqi(ul_snr_db);
 
   ul_ind.crc_ind.sfn = gnb_current_frame;
   ul_ind.crc_ind.slot = gnb_current_slot;
@@ -1374,9 +1380,9 @@ static void macemu_gnb_synth_crcfail(NR_IF_Module_t *if_inst, NR_UE_info_t *UE, 
   ul_ind.crc_pdu_list[0].harq_id = pid;
   ul_ind.crc_pdu_list[0].tb_crc_status = 1; /* CRC failure */
   ul_ind.crc_pdu_list[0].num_cb = 0;
-  ul_ind.crc_pdu_list[0].ul_cqi = ul_cqi;
-  ul_ind.crc_pdu_list[0].timing_advance = 31;
-  ul_ind.crc_pdu_list[0].rssi = 800;
+  ul_ind.crc_pdu_list[0].ul_cqi = 0xff;
+  ul_ind.crc_pdu_list[0].timing_advance = 0xffff;
+  ul_ind.crc_pdu_list[0].rssi = 0;
 
   /* Paired rx_pdu to satisfy handle_nr_ulsch gating; pdu bytes unused on
    * CRC failure (nr_rx_sdu is called with pdu=NULL for failed TBs). */
@@ -1388,12 +1394,12 @@ static void macemu_gnb_synth_crcfail(NR_IF_Module_t *if_inst, NR_UE_info_t *UE, 
   ul_ind.rx_pdu_list[0].harq_id = pid;
   ul_ind.rx_pdu_list[0].pdu_length = 0;
   ul_ind.rx_pdu_list[0].pdu = NULL;
-  ul_ind.rx_pdu_list[0].ul_cqi = ul_cqi;
-  ul_ind.rx_pdu_list[0].timing_advance = 31;
-  ul_ind.rx_pdu_list[0].rssi = 800;
+  ul_ind.rx_pdu_list[0].ul_cqi = 0xff;
+  ul_ind.rx_pdu_list[0].timing_advance = 0xffff;
+  ul_ind.rx_pdu_list[0].rssi = 0;
 
   if_inst->NR_UL_indication(&ul_ind);
-  gnb_total_ul_synth_crcfail++;
+  gnb_total_ul_synth_dtx++;
 }
 
 static void macemu_gnb_pump_ul_feedback(NR_IF_Module_t *if_inst)
@@ -1419,11 +1425,20 @@ static void macemu_gnb_pump_ul_feedback(NR_IF_Module_t *if_inst)
         break;
 
       macemu_ul_pending_t *slot = &macemu_ul_pending[ue_id][pid];
+      if (slot->buf && slot->rnti != UE->rnti) {
+        LOG_W(MAC, "[MACEMU] dropping stale UL arrival ue=%d pid=%d RNTI %04x (current %04x)\n",
+              ue_id, pid, slot->rnti, UE->rnti);
+        free(slot->buf);
+        slot->buf = NULL;
+        slot->len = 0;
+        slot->rnti = 0;
+      }
       if (slot->buf) {
         uint8_t *buf = slot->buf;
         const int len = slot->len;
         slot->buf = NULL;
         slot->len = 0;
+        slot->rnti = 0;
         ul_drain_track[ue_id].tracked[pid] = false;
         macemu_gnb_deliver_pusch(if_inst, buf, len); /* pops the head via stock path */
         free(buf);
@@ -1438,11 +1453,11 @@ static void macemu_gnb_pump_ul_feedback(NR_IF_Module_t *if_inst)
       if (now_us - ul_drain_track[ue_id].first_seen_us[pid] < UL_DRAIN_TIMEOUT_US)
         break;
 
-      LOG_W(MAC, "[MACEMU] UL PUSCH pid=%d RNTI %04x overdue (%lums): synthetic CRC failure\n",
+      LOG_W(MAC, "[MACEMU] UL PUSCH pid=%d RNTI %04x overdue (%lums): synthetic DTX\n",
             pid, UE->rnti,
             (unsigned long)((now_us - ul_drain_track[ue_id].first_seen_us[pid]) / 1000));
       ul_drain_track[ue_id].tracked[pid] = false;
-      macemu_gnb_synth_crcfail(if_inst, UE, pid); /* pops the head via stock path */
+      macemu_gnb_synth_dtx(if_inst, UE, pid); /* pops the head via stock path */
     }
 
     /* Drop stale stashed arrivals whose pid is no longer awaited (e.g. the
@@ -1460,6 +1475,7 @@ static void macemu_gnb_pump_ul_feedback(NR_IF_Module_t *if_inst)
         free(slot->buf);
         slot->buf = NULL;
         slot->len = 0;
+        slot->rnti = 0;
       }
     }
   }
@@ -1967,11 +1983,11 @@ static void *macemu_gnb_slot_thread(void *arg)
       uint64_t actual_us = (now_ns - t0_ns) / 1000;
       long drift_us = (long)(actual_us - expected_us);
       long avg_jitter_us = (long)(jitter_sum_ns / slot_count) / 1000;
-      LOG_D(MAC, "[MACEMU] gNB slot_count=%lu drift=%+ldus avg_jitter=%ldus max_jitter=%ldus late(>50us)=%ld freezes=%ld pdsch=%d ul_dci=%d uci_rx=%d pusch_rx=%d ul_synth_crcfail=%d udp_drops=%d prach_coll=%d pucch_dtx=%lu\n",
+      LOG_D(MAC, "[MACEMU] gNB slot_count=%lu drift=%+ldus avg_jitter=%ldus max_jitter=%ldus late(>50us)=%ld freezes=%ld pdsch=%d ul_dci=%d uci_rx=%d pusch_rx=%d ul_synth_dtx=%d udp_drops=%d prach_coll=%d pucch_dtx=%lu\n",
             (unsigned long)slot_count, drift_us, avg_jitter_us,
             jitter_max_ns / 1000, late_count, freeze_count,
             total_pdsch_sent, total_ul_dci_sent,
-            gnb_total_uci, gnb_total_pusch, gnb_total_ul_synth_crcfail, macemu_udp_send_drops,
+            gnb_total_uci, gnb_total_pusch, gnb_total_ul_synth_dtx, macemu_udp_send_drops,
             gnb_total_prach_collisions, (unsigned long)total_pucch_dtx);
       /* Per-stage breakdown over the last 2000-slot window. avg=total/2000,
        * giving fraction of slot budget eaten per stage. max is the worst

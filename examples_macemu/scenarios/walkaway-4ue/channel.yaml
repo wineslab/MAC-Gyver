@@ -1,0 +1,42 @@
+#@ ues: 4
+#@ duration_s: 480
+#@ mode: recovery
+#
+# Four UEs repeatedly leave coverage and return as path loss follows a
+# 120-second cycle.
+
+gnb:
+  tx_power_dbm: 24
+  antenna_gain_dbi: 8
+  noise_figure_db: 5
+
+ue_defaults:
+  noise_figure_db: 9
+
+srs_noise: true
+pathloss_swing_db: 45
+pathloss_period_s: 120
+
+pathloss_models:
+  cell:
+    type: fixed
+    fixed_db: 103
+
+fading_profiles:
+  cdl_a_5kmh:
+    type: cdl
+    cdl_profile: A
+    delay_spread_ns: 30
+    doppler_hz: 16.2
+
+radio_profiles:
+  em9293:
+    bler_floor: 1.2e-5
+    pucch_dtx_window_ns: 475
+    pucch_dtx_sigma_ns: 140
+
+ues:
+  - ue_ids: [0, 1, 2, 3]
+    radio_profile: em9293
+    pathloss_model: cell
+    fading_profile: cdl_a_5kmh

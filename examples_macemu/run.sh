@@ -169,10 +169,13 @@ if ! [[ "$num_ues" =~ ^[0-9]+$ ]] || [ "$num_ues" -lt 1 ] || [ "$num_ues" -gt 90
   exit 2
 fi
 scenario_mode=$(sed -n 's/^#@ *mode: *//p' "$channel_config" | head -n1)
-if [ "$scenario_mode" != throughput ]; then
-  echo "Invalid '#@ mode' value in $channel_config: $scenario_mode" >&2
-  exit 2
-fi
+case "$scenario_mode" in
+  throughput|recovery) ;;
+  *)
+    echo "Invalid '#@ mode' value in $channel_config: $scenario_mode" >&2
+    exit 2
+    ;;
+esac
 
 for binary in nr-softmodem nr-uesoftmodem; do
   if [ ! -x "$repo_root/cmake_targets/ran_build/build/$binary" ]; then
@@ -265,9 +268,15 @@ while :; do
   for ((ue = 0; ue < num_ues; ue++)); do
     ue_container="macemu-example-ue-$ue"
     if [ "$(docker inspect --format '{{.State.Running}}' "$ue_container" 2>/dev/null || true)" != true ]; then
-      printf '\n[macemu] UE %d exited while waiting for attachment\n' "$ue" >&2
-      docker logs --tail 100 "$ue_container" >&2 || true
-      exit 1
+      if [ "$scenario_mode" = recovery ]; then
+        printf '\n[macemu] restarting UE %d while waiting for initial attachment\n' "$ue"
+        docker start "$ue_container" >/dev/null
+        sleep 1
+      else
+        printf '\n[macemu] UE %d exited while waiting for attachment\n' "$ue" >&2
+        docker logs --tail 100 "$ue_container" >&2 || true
+        exit 1
+      fi
     fi
   done
   attached=0
@@ -296,7 +305,11 @@ if [ "$command" = up ]; then
   exit 0
 fi
 
-"$example_dir/mgen.sh" "$scenario"
+if [ "$scenario_mode" = recovery ]; then
+  "$example_dir/recovery.sh" "$scenario"
+else
+  "$example_dir/mgen.sh" "$scenario"
+fi
 echo "[macemu] experiment complete; stopping the stack"
 down
 started=false

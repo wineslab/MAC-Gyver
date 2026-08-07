@@ -53,6 +53,9 @@
 #include "ds/byte_array.h"
 #include "key_nas_deriver.h"
 #include "nr-uesoftmodem.h"
+#include "nfapi/oai_integration/vendor_ext.h"
+
+#define MACEMU_UE_RESTART_EXIT_CODE 2
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
 #include "curve_25519.h"
@@ -2220,6 +2223,15 @@ void *nas_nrue(void *args_p)
         /* In N1 mode, upon indication from lower layers that the access stratum connection has been released,
            the UE shall enter 5GMM-IDLE mode and consider the N1 NAS signalling connection released (3GPP TS 24.501) */
         nas->fiveGMM_mode = FGS_IDLE;
+        /* The soft UE has no NAS re-registration loop yet. In MACEMU mode,
+         * exit after the AS release has reached NAS so the recovery harness
+         * can restart this UE as a fresh process. */
+        if (NFAPI_MODE == NFAPI_MODE_MACEMU && !nas->termination_procedure) {
+          LOG_A(NAS,
+                "[MACEMU UE] NAS entered IDLE (cause %d); exiting for a fresh attach\n",
+                NR_NAS_CONN_RELEASE_IND(msg_p).cause);
+          exit(MACEMU_UE_RESTART_EXIT_CODE);
+        }
         // TODO handle connection release
         if (nas->termination_procedure) {
           /* the following is not clean, but probably necessary: we need to give
