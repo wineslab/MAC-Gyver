@@ -980,8 +980,19 @@ static void *macemu_ue_slot_thread(void *arg)
 
 /* ---- Init / Stop ---- */
 
-void macemu_ue_init(uint8_t ue_id)
+void macemu_ue_init(uint8_t ue_id, int nb_antennas_rx, int nb_antennas_tx)
 {
+  AssertFatal(nb_antennas_rx == MACEMU_UE_ANTENNA_PORTS
+                  && nb_antennas_tx == MACEMU_UE_ANTENNA_PORTS,
+              "[MACEMU UE] only %dRX/%dTX UEs are currently supported; configured RX=%d TX=%d. "
+              "Use --ue-nb-ant-rx %d --ue-nb-ant-tx %d.\n",
+              MACEMU_UE_ANTENNA_PORTS,
+              MACEMU_UE_ANTENNA_PORTS,
+              nb_antennas_rx,
+              nb_antennas_tx,
+              MACEMU_UE_ANTENNA_PORTS,
+              MACEMU_UE_ANTENNA_PORTS);
+
   my_ue_id = ue_id;
 
   LOG_I(MAC, "[MACEMU UE] Initializing UE MAC emulator (ue_id=%d)\n", ue_id);

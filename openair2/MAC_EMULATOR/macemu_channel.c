@@ -755,14 +755,115 @@ void macemu_channel_init_rf_mismatch(int n_gnb_rx, int n_ue_rx)
 
 void macemu_channel_init_cdl_states(int n_tx, int n_rx)
 {
-  /* CDL spatial fading is not built in this commit; fading profiles cannot
-   * be configured, so there is nothing to instantiate. */
-  (void)n_tx;
-  (void)n_rx;
+  if (n_tx < 1 || n_rx < 1) return;
+
+  int n_cdl_ues = 0;
+  for (int i = 0; i < MACEMU_MAX_UES; i++) {
+    macemu_ue_channel_t *uc = &macemu_chan.ue_channels[i];
+    if (!uc->has_channel || !uc->fading || !uc->fading->is_cdl) continue;
+
+    const cdl_table_t *table = macemu_cdl_table(uc->fading->cdl_profile);
+    if (!table) {
+      LOG_E(MAC, "[MACEMU CHAN] UE %d: CDL-%c table not implemented yet, skipping\n",
+            i, uc->fading->cdl_profile);
+      continue;
+    }
+
+    /* The MIMO BLER path (mimo_bler_snr_eff_db in this file) samples H
+     * once per PRB at the PRB-center SC, relying on intra-PRB channel
+     * coherence. That assumption holds when the coherence BW is wider
+     * than ~half a PRB.
+     *
+     *   coherence_BW ≈ 1 / (2π · DS)
+     *
+     * At DS = 300 ns: coherence_BW ≈ 530 kHz ≈ 1.5 PRBs at 30 kHz SCS
+     * — within a PRB, |H(f)| can rotate by ~36°, still small enough
+     * that the center-SC sample is representative. Above 300 ns this
+     * breaks down: intra-PRB phase rotation > 60° and the per-PRB
+     * SINR diverges from the true per-PRB-averaged value, biasing
+     * BLER → OLLA → MCS selection.
+     *
+     * Rather than silently degrading, fail loudly. To raise the cap,
+     * extend mimo_bler_snr_eff_db to per-SC accumulation (12× the
+     * BLER worker cost). For now, our validated channel set
+     * (CDL-A/B/C/D at typical UMa/UMi DS ≤ 300 ns) stays within
+     * spec. */
+    AssertFatal(uc->fading->delay_spread_ns <= 300.0,
+                "[MACEMU CHAN] UE %d delay_spread_ns=%.1f > 300 ns. The MIMO BLER "
+                "per-PRB-center-SC approximation only holds while coherence_BW > ~0.5 "
+                "PRB (DS ≤ 300 ns at 30 kHz SCS). Reduce delay_spread_ns or extend "
+                "mimo_bler_snr_eff_db in macemu_channel.c to per-SC accumulation.\n",
+                i, uc->fading->delay_spread_ns);
+
+    uc->cdl_state = malloc(sizeof(macemu_cdl_state_t));
+    AssertFatal(uc->cdl_state != NULL, "[MACEMU CHAN] malloc cdl_state failed\n");
+
+    /* Per-UE seed: profile's channel_seed (if set) + UE id, else default. */
+    uint32_t seed = uc->fading->channel_seed
+                      ? uc->fading->channel_seed + (uint32_t)i
+                      : 0xCD100001u + (uint32_t)i;
+
+    int rc = macemu_cdl_state_init(uc->cdl_state, table,
+                                    uc->fading->delay_spread_ns,
+                                    uc->fading->doppler_hz,
+                                    n_tx, n_rx, seed);
+    AssertFatal(rc == 0, "[MACEMU CHAN] macemu_cdl_state_init failed for UE %d\n", i);
+
+    /* Build per-SC phase + outer-product tables so per-SC channel queries
+     * for CSI, SRS, and BLER hit cached values instead of recomputing
+     * cos/sin per cluster per SC.
+     * Same caching pattern the legacy scalar Jakes path already uses. */
+    const int n_sc = macemu_chan.n_rb_dl * 12;
+    const int f_dc_sc = n_sc / 2; /* centered BWP: middle SC = DC */
+    rc = macemu_cdl_state_build_sc_tables(uc->cdl_state, n_sc,
+                                          macemu_chan.scs_hz, f_dc_sc);
+    AssertFatal(rc == 0, "[MACEMU CHAN] cdl sc tables build failed for UE %d\n", i);
+
+    /* One-shot sanity log for the first CDL UE: snapshot H[n_rx x n_tx] at
+     * t=0, PRB=center, then 2x2 Hermitian eigendecomp of H*H^H. Eigenvalues
+     * are the squared singular values; condition (dB) flags rank-deficient
+     * channels (high cond ⇒ effectively rank-1 even though H has 2 rows). */
+    if (n_cdl_ues == 0 && n_rx == 2) {
+      double _Complex H[8]; /* up to 2x4 */
+      macemu_cdl_compute_h_prb(uc->cdl_state, 0.0, 0.0, H);
+      double _Complex M[4];
+      for (int r = 0; r < 2; r++)
+        for (int c = 0; c < 2; c++) {
+          double _Complex acc = 0;
+          for (int t = 0; t < n_tx; t++)
+            acc += H[r * n_tx + t] * conj(H[c * n_tx + t]);
+          M[r * 2 + c] = acc;
+        }
+      const double tr  = creal(M[0]) + creal(M[3]);
+      const double det = creal(M[0]) * creal(M[3])
+                       - creal(M[1]) * creal(M[1])
+                       - cimag(M[1]) * cimag(M[1]);
+      double disc = tr * tr - 4.0 * det;
+      if (disc < 0.0) disc = 0.0;
+      disc = sqrt(disc);
+      const double l1 = 0.5 * (tr + disc);
+      const double l2 = 0.5 * (tr - disc);
+      LOG_D(MAC, "[MACEMU CHAN] UE %d CDL-%c sanity (H[2x%d] at t=0, PRB=ctr): "
+                 "eig=[%.3f, %.3f], cond=%.1f dB\n",
+            i, uc->fading->cdl_profile, n_tx, l1, l2,
+            10.0 * log10(l1 / fmax(l2, 1e-12)));
+    }
+    n_cdl_ues++;
+  }
+  if (n_cdl_ues > 0)
+    LOG_I(MAC, "[MACEMU CHAN] CDL states initialized for %d UEs (n_tx=%d n_rx=%d)\n",
+          n_cdl_ues, n_tx, n_rx);
 }
 
 void macemu_channel_free_cdl_states(void)
 {
+  for (int i = 0; i < MACEMU_MAX_UES; i++) {
+    macemu_cdl_state_t *s = macemu_chan.ue_channels[i].cdl_state;
+    if (!s) continue;
+    macemu_cdl_state_free(s);
+    free(s);
+    macemu_chan.ue_channels[i].cdl_state = NULL;
+  }
 }
 
 /* CQI index → equivalent MCS (Table 1).
@@ -983,13 +1084,6 @@ int16_t macemu_channel_compute_dl_rsrp_dbm(uint8_t ue_id)
   return (int16_t)lround(rsrp_db);
 }
 
-/* PRB stride used by wb_csi: sample 1 in N PRBs rather than walking the
- * full BWP. Wideband second-order moment is dominated by long-term
- * statistics, so sparse sampling is plenty for rank/CQI selection.
- * At stride=8 on 106 PRBs we touch ~13 sample points, ~2.5k complex muls
- * per UE per call (4×2 antennas, 24 clusters). */
-#define MACEMU_CSI_PRB_STRIDE 8
-
 /* Capacity-based rank rule hysteresis. Pick rank-2 only if its capacity
  * exceeds rank-1 by this margin (bits/s/Hz). Avoids flapping when the
  * two ranks are within a hair of each other. */
@@ -1116,6 +1210,12 @@ static void pm_idx_to_xfields(int pm_idx, int layers,
   (void)i11_bits;
 }
 
+/* Convert a c16_t precoding weight (scaled by SHRT_MAX in
+ * convert_precoder_weight) back to a unit-norm double complex value. */
+static inline double _Complex c16_to_cdouble(c16_t w)
+{
+  return ((double)w.r + I * (double)w.i) / 32767.0;
+}
 
 void macemu_channel_compute_wb_csi(uint8_t ue_id, double time_s,
                                     macemu_csi_t *csi_out)
@@ -1138,11 +1238,18 @@ void macemu_channel_compute_wb_csi(uint8_t ue_id, double time_s,
   if (!ue->has_channel) {
     /* Ideal radio (no channel model): there is no H matrix to derive CSI
      * from, so report the ideal cell's CSI directly — CQI 15 and full rank
-     * on a multi-port cell (an identity channel has perfectly orthogonal
-     * layers).  PMI stays 0: decode is perfect by construction, so the
-     * precoder choice is immaterial. */
+     * within the configured gNB/UE layer caps (an identity channel has
+     * perfectly orthogonal layers). PMI stays 0: decode is perfect by
+     * construction, so the precoder choice is immaterial. */
+    int ideal_rank = macemu_chan.nb_antennas_tx;
+    if (ideal_rank > MACEMU_UE_ANTENNA_PORTS)
+      ideal_rank = MACEMU_UE_ANTENNA_PORTS;
+    if (ideal_rank > macemu_chan.max_dl_mimo_layers)
+      ideal_rank = macemu_chan.max_dl_mimo_layers;
+    if (ideal_rank < 1)
+      ideal_rank = 1;
     csi_out->cqi = 15;
-    csi_out->ri = (uint8_t)(macemu_chan.nb_antennas_tx >= 2 ? 2 : 1);
+    csi_out->ri = (uint8_t)ideal_rank;
     return;
   }
 
@@ -1151,9 +1258,363 @@ void macemu_channel_compute_wb_csi(uint8_t ue_id, double time_s,
     return;
   csi_out->snr_avg_db = 10.0 * log10(snr_lin);
 
-  /* Rank-1 only in this commit: without CDL spatial fading there is no
-   * per-port complex matrix, so rank-2/PMI CSI is not computed and the
-   * caller falls back to the legacy scalar-CQI path. */
+  /* Non-CDL UEs (legacy Jakes/TDL with scalar |H|²): treat as rank-1.
+   * The trace of the (1×1) "channel" is just E[|H|²], and we don't have
+   * the per-port complex matrix needed for rank-2. */
+  if (ue->cdl_state == NULL) {
+    return;
+  }
+  const macemu_cdl_state_t *cdl = ue->cdl_state;
+  const int n_tx = cdl->n_tx;
+  const int n_rx = cdl->n_rx;
+  if (n_rx == 1) {
+    /* SISO (1-RX UE on CDL channel): no per-layer SINR — just emit a
+     * scalar SNR-based CQI so the gNB scheduler doesn't fall back to
+     * MCS 9. The legacy compute_dl_cqi_table1 path reads from
+     * ue_faders[] which isn't initialized for CDL UEs, so without
+     * this branch SISO CDL UEs produce CQI=0 → "invalid cqi_idx 0,
+     * default to MCS 9" → DL stuck at ~14 Mbps/UE. RI stays 1, PMI 0. */
+    const double snr_db = csi_out->snr_avg_db;
+    int snr_int = (int)floor(snr_db);
+    uint8_t cqi;
+    if      (snr_int <=  0) cqi = 0;
+    else if (snr_int <=  2) cqi = 4;
+    else if (snr_int <=  5) cqi = 6;
+    else if (snr_int <=  9) cqi = 8;
+    else if (snr_int <= 12) cqi = 10;
+    else if (snr_int <= 15) cqi = 11;
+    else if (snr_int <= 18) cqi = 13;
+    else                    cqi = 15;
+    csi_out->cqi = cqi;
+    csi_out->ri = 1;
+    return;
+  }
+  if (n_rx != 2) {
+    /* Phase-1 scope: 2-RX UEs only beyond SISO. 4-RX would need a
+     * 4×4 eigendecomp and is out of scope here. */
+    return;
+  }
+  const int max_layers = macemu_chan.max_dl_mimo_layers;
+  const int rank_cap = (max_layers < n_rx) ? max_layers : n_rx;
+
+  /* Hoist Jakes envelope evaluation once per call (frequency-flat), then
+   * fold the per-cluster Doppler bias into alpha_eff[] (also time-only).
+   * After this, the per-SC inner loop in compute_h_sc is pure table
+   * lookups + complex muladd — no cos/sin. */
+  double _Complex alpha[JAKES_MAX_TAPS];
+  jakes_fader_evaluate(&cdl->fader, time_s, alpha);
+  double _Complex alpha_eff[JAKES_MAX_TAPS];
+  for (int c = 0; c < cdl->n_clusters; c++) {
+    const double dop = 2.0 * M_PI * cdl->doppler_bias_hz[c] * time_s;
+    alpha_eff[c] = alpha[c] * (cos(dop) + I * sin(dop));
+  }
+
+  /* Full-BWP PRB walk:
+   *   - accumulate M_wb = Σ_k H_k H_k^H (for wideband RI selection)
+   *   - store per-sample (m00, m11, m01) for the CQI EESM step
+   *   - store the full per-sample H matrix for the PMI codebook search
+   * 2x2 Hermitian per sample: m00, m11 real ≥ 0, m01 complex (m10 = conj).
+   * Per-sample H is n_rx × n_tx complex, row-major. */
+  const int n_rb = macemu_chan.n_rb_dl;
+  AssertFatal(n_rb > 0 && n_rb <= MACEMU_MAX_PRB,
+              "wb_csi supports 1..%d PRBs, configured N_RB_DL=%d\n",
+              MACEMU_MAX_PRB, n_rb);
+  double per_sample_m00[MACEMU_MAX_PRB], per_sample_m11[MACEMU_MAX_PRB];
+  double _Complex per_sample_m01[MACEMU_MAX_PRB];
+  /* Per-sample H matrices: [sample][r * n_tx + t]. Sized for max 2x4. */
+  double _Complex per_sample_H[MACEMU_MAX_PRB][8];
+  double m00_wb = 0.0, m11_wb = 0.0;
+  double _Complex m01_wb = 0.0;
+  int n_samples = 0;
+  for (int rb = 0; rb < n_rb; rb++) {
+    /* Per-PRB HH^H averaged over all 12 SCs in the PRB. This is
+     * "subband-of-1-PRB" granularity — the finest scheduling unit
+     * available to a PRB-allocating scheduler. The CQI worker absorbs
+     * the 12-SC-per-PRB cost; the slot thread is unaffected. */
+    double acc00 = 0.0, acc11 = 0.0;
+    double _Complex acc01 = 0.0;
+    double _Complex H_sc[8];
+
+    for (int sc_off = 0; sc_off < 12; sc_off++) {
+      const int sc = rb * 12 + sc_off;
+      macemu_cdl_compute_h_sc(cdl, alpha_eff, time_s, sc, H_sc);
+      for (int t = 0; t < n_tx; t++) {
+        const double _Complex h0 = H_sc[0 * n_tx + t];
+        const double _Complex h1 = H_sc[1 * n_tx + t];
+        acc00 += creal(h0) * creal(h0) + cimag(h0) * cimag(h0);
+        acc11 += creal(h1) * creal(h1) + cimag(h1) * cimag(h1);
+        acc01 += h0 * conj(h1);
+      }
+      /* Save the PRB-center SC's H matrix for the PMI search. */
+      if (sc_off == 6)
+        memcpy(per_sample_H[n_samples], H_sc, sizeof(H_sc));
+    }
+    /* PRB-average over 12 SCs. */
+    acc00 /= 12.0;
+    acc11 /= 12.0;
+    acc01 /= 12.0;
+
+    per_sample_m00[n_samples] = acc00;
+    per_sample_m11[n_samples] = acc11;
+    per_sample_m01[n_samples] = acc01;
+    m00_wb += acc00;
+    m11_wb += acc11;
+    m01_wb += acc01;
+    n_samples++;
+  }
+  if (n_samples == 0)
+    return;
+  const double m00_avg = m00_wb / n_samples;
+  const double m11_avg = m11_wb / n_samples;
+  const double _Complex m01_avg = m01_wb / n_samples;
+
+  /* Wideband 2×2 Hermitian eigenvalues of the *averaged* per-PRB Gram —
+   * kept only for the eig_wb diagnostic field. NOT used for the wideband
+   * RI decision (see below for why). */
+  const double tr_wb  = m00_avg + m11_avg;
+  const double det_wb = m00_avg * m11_avg
+                        - (creal(m01_avg) * creal(m01_avg) + cimag(m01_avg) * cimag(m01_avg));
+  double disc_wb = tr_wb * tr_wb - 4.0 * det_wb;
+  if (disc_wb < 0.0) disc_wb = 0.0;
+  disc_wb = sqrt(disc_wb);
+  double l1 = 0.5 * (tr_wb + disc_wb);
+  double l2 = 0.5 * (tr_wb - disc_wb);
+  if (l2 < 0.0) l2 = 0.0;
+  csi_out->eig_wb[0] = l1;
+  csi_out->eig_wb[1] = l2;
+
+  /* Wideband RI: per-PRB capacity vote across PRBs (matches OAI L1's
+   * nr_csi_rs_ri_estimation in csi_rx.c which votes per-subcarrier on
+   * Gram conditional-number).  The previous formula
+   *      ri = (log2(1+λ_avg·γ/2)·2 > log2(1+λ_avg·γ)) ? 2 : 1
+   * applied a single-channel capacity formula to the AVERAGED Gram
+   * eigenvalues. A wideband transmission's capacity is
+   *      C_L = Σ_k Σ_{l=1..L} log2(1 + σ_l²(k)·γ/L)
+   * (sum of per-PRB log-capacities), NOT
+   *      log2(1 + λ(avg-Gram)·γ/L).
+   * The averaged-Gram form over-states the small eigenvalue (Jensen on
+   * concave log) and biases rank-2 selection — visible as macemu picking
+   * RI=2 even on channels where NO per-PRB Gram supports rank-2.
+   *
+   * Loop body below was already computing the per-PRB rank-2 vote
+   * (sample_r2) for the subband_rank2_count diagnostic; we now reuse
+   * those votes to drive the wideband RI by majority. */
+  double sample_l1[MACEMU_MAX_PRB], sample_l2[MACEMU_MAX_PRB];
+  int n_samples_rank2_capable = 0;
+  /* Track longest contiguous run of rank-2-favorable PRBs. PDSCH
+   * allocations are contiguous, so only this run is schedulable as a
+   * single rank-2 TB. cur_run resets on any rank-1 PRB. */
+  int cur_run = 0, max_run = 0;
+  for (int i = 0; i < n_samples; i++) {
+    const double tr_i  = per_sample_m00[i] + per_sample_m11[i];
+    const double det_i = per_sample_m00[i] * per_sample_m11[i]
+                         - (creal(per_sample_m01[i]) * creal(per_sample_m01[i])
+                            + cimag(per_sample_m01[i]) * cimag(per_sample_m01[i]));
+    double disc_i = tr_i * tr_i - 4.0 * det_i;
+    if (disc_i < 0.0) disc_i = 0.0;
+    disc_i = sqrt(disc_i);
+    sample_l1[i] = 0.5 * (tr_i + disc_i);
+    sample_l2[i] = 0.5 * (tr_i - disc_i);
+    if (sample_l2[i] < 0.0) sample_l2[i] = 0.0;
+    /* Per-PRB capacity comparison + hysteresis. */
+    bool sample_r2 = false;
+    if (rank_cap >= 2 && sample_l2[i] > 0.0) {
+      const double c1_i = log2(1.0 + sample_l1[i] * snr_lin);
+      const double c2_i = log2(1.0 + sample_l1[i] * snr_lin * 0.5)
+                        + log2(1.0 + sample_l2[i] * snr_lin * 0.5);
+      if (c2_i > c1_i + MACEMU_CSI_RANK_HYSTERESIS) {
+        n_samples_rank2_capable++;
+        sample_r2 = true;
+      }
+    }
+    if (sample_r2) {
+      cur_run++;
+      if (cur_run > max_run) max_run = cur_run;
+    } else {
+      cur_run = 0;
+    }
+  }
+  csi_out->subband_rank2_count = (n_samples_rank2_capable > 255) ? 255 : (uint8_t)n_samples_rank2_capable;
+  csi_out->subband_count = (n_samples > 255) ? 255 : (uint8_t)n_samples;
+  csi_out->subband_max_contig_r2 = (max_run > 255) ? 255 : (uint8_t)max_run;
+
+  /* Wideband RI = strict majority of per-PRB rank-2 votes (>= 50%+1).
+   * Ties go to rank-1 (conservative). Matches OAI L1 csi_rx.c majority
+   * vote pattern across subcarriers. */
+  int ri = (rank_cap >= 2 && 2 * n_samples_rank2_capable > n_samples) ? 2 : 1;
+  csi_out->ri = ri;
+
+  /* ---- Per-rank CQI via EESM over per-sample per-layer SNRs ----
+   *
+   * For the chosen RI, per-sample λ_r(k) is the eigenvalue of H_k H_k^H
+   * for layer r ∈ [0, RI). Per-layer per-sample SNR with equal power
+   * split:
+   *   SNR_{r,k} = λ_r(k) · snr_avg / RI
+   * EESM pools these as if they were N_samples × RI independent
+   * resource samples:
+   *   SNR_eff(β) = -β · log((1/(N·RI)) · Σ_k Σ_r exp(-SNR_{r,k} / β))
+   * Same shape the legacy compute_dl_cqi_table1 uses, generalized to
+   * multi-layer with the per-rank power split. We then run the same
+   * 15→1 CQI search: highest CQI whose equivalent-MCS Richards BLER
+   * is ≤ 10%.
+   *
+   * No BLER curves loaded → fall back to flat link-budget CQI ladder,
+   * matching compute_dl_cqi_table1's behaviour. */
+  int nprb_idx = n_rb;
+  const int prb_min = macemu_chan.bler_prb_min[MACEMU_DIR_DL][0];
+  const int prb_max = macemu_chan.bler_prb_max[MACEMU_DIR_DL][0];
+  if (prb_max > 0) {
+    if (nprb_idx < prb_min) nprb_idx = prb_min;
+    if (nprb_idx > prb_max) nprb_idx = prb_max;
+  } else {
+    /* No BLER curves loaded: flat-SNR CQI ladder. */
+    const double snr_db = csi_out->snr_avg_db;
+    int snr_int = (int)floor(snr_db);
+    uint8_t cqi;
+    if      (snr_int <=  0) cqi = 0;
+    else if (snr_int <=  2) cqi = 4;
+    else if (snr_int <=  5) cqi = 6;
+    else if (snr_int <=  9) cqi = 8;
+    else if (snr_int <= 12) cqi = 10;
+    else if (snr_int <= 15) cqi = 11;
+    else if (snr_int <= 18) cqi = 13;
+    else                    cqi = 15;
+    csi_out->cqi = cqi;
+    return;
+  }
+
+  /* Sweep CQI candidates 15→1, pick the highest whose equivalent MCS
+   * gives Richards BLER ≤ 10%.  Per-sample eigenvalues (sample_l1,
+   * sample_l2) were computed above as part of the wideband RI vote. */
+  const int n_eesm_samples = n_samples * ri;
+  const double snr_per_layer = snr_lin / (double)ri;
+  uint8_t chosen_cqi = 0;
+  for (int cqi = 15; cqi >= 1; cqi--) {
+    const int mcs = cqi_to_mcs_table1[cqi];
+    if (mcs >= MACEMU_MAX_MCS) continue;
+    const double beta = eesm_beta_table1[mcs];
+    if (beta <= 0) continue;
+    const macemu_richards_params_t *p =
+        &macemu_chan.bler_params[MACEMU_DIR_DL][0][nprb_idx][mcs];
+    if (!p->valid) continue;
+
+    /* EESM with log-sum-exp shift. */
+    double x_max = -INFINITY;
+    for (int i = 0; i < n_samples; i++) {
+      const double x1 = -(sample_l1[i] * snr_per_layer) / beta;
+      if (x1 > x_max) x_max = x1;
+      if (ri == 2) {
+        const double x2 = -(sample_l2[i] * snr_per_layer) / beta;
+        if (x2 > x_max) x_max = x2;
+      }
+    }
+    double sum_shifted = 0.0;
+    for (int i = 0; i < n_samples; i++) {
+      sum_shifted += exp(-(sample_l1[i] * snr_per_layer) / beta - x_max);
+      if (ri == 2)
+        sum_shifted += exp(-(sample_l2[i] * snr_per_layer) / beta - x_max);
+    }
+    const double log_mean = x_max + log(sum_shifted / n_eesm_samples);
+    const double snr_eff_linear = -beta * log_mean;
+    if (snr_eff_linear <= 0) continue;
+    const double snr_eff_db = 10.0 * log10(snr_eff_linear);
+    const double bler = richards_bler(snr_eff_db, p);
+    if (bler <= 0.1) {
+      chosen_cqi = (uint8_t)cqi;
+      break;
+    }
+  }
+  csi_out->cqi = chosen_cqi;
+
+  /* ---- PMI codebook search (4-port Type-I single-panel) ----
+   *
+   * Reuses OAI's pre-built pmi_list from init_DL_MIMO_codebook (handed
+   * in via macemu_channel_set_pmi_codebook). For each codeword in the
+   * chosen rank's pm_idx range, capacity metric:
+   *
+   *   rank-1: Σ_k log(1 + snr · |H_k · w|²)
+   *   rank-2: Σ_k log-det(I₂ + (snr/2) · (H_k W)ᴴ (H_k W))
+   *
+   * det of 2×2 Hermitian M = (HW)ᴴ HW:
+   *   det(I + α·M) = 1 + α·tr(M) + α²·det(M)
+   *
+   * Pick the pm_idx maximizing the sum across samples, then decode
+   * back to (i11, i12, i13, i2) packed into pmi_x1/pmi_x2 the way
+   * the gNB scheduler expects (gNB_scheduler_primitives.c:196-216). */
+  if (!g_pmi_book.initialized || ri < 1 || ri > g_pmi_book.max_layers) {
+    csi_out->pmi_x1 = 0;
+    csi_out->pmi_x2 = 0;
+    return;
+  }
+  const int rank_idx = ri - 1;
+  const int pmi_start = g_pmi_book.rank_offset[rank_idx];
+  const int pmi_count = g_pmi_book.rank_size[rank_idx];
+  const double snr_per_layer_pmi = snr_lin / (double)ri;
+
+  double best_metric = -INFINITY;
+  int    best_pm_idx = pmi_start;
+  for (int idx = 0; idx < pmi_count; idx++) {
+    const int pm_idx = pmi_start + idx;
+    const nfapi_nr_pm_pdu_t *pm = &g_pmi_book.pmi_pdu[pm_idx];
+    if (pm->num_ant_ports != n_tx || pm->numLayers != ri)
+      continue; /* sanity: skip malformed entries */
+
+    /* Convert this codeword's weights from c16_t to double complex.
+     * Layout in OAI: weights[layer][port] = W[port,layer] of the
+     * spec's L×P precoding matrix. We store W as [port][layer] for
+     * the matmul below. */
+    double _Complex W[8][2]; /* up to n_tx=8, n_layers=2 */
+    for (int L = 0; L < ri; L++)
+      for (int P = 0; P < n_tx; P++)
+        W[P][L] = c16_to_cdouble(pm->weights[L][P]);
+
+    /* Accumulate capacity over per-sample H matrices. */
+    double cap = 0.0;
+    for (int s = 0; s < n_samples; s++) {
+      const double _Complex *Hs = per_sample_H[s];
+
+      /* HW = H × W, shape n_rx × ri. For 2×4 H and ri ≤ 2: 4 entries. */
+      double _Complex HW[2][2] = {{0}};
+      for (int r = 0; r < n_rx; r++) {
+        for (int L = 0; L < ri; L++) {
+          double _Complex acc = 0;
+          for (int t = 0; t < n_tx; t++)
+            acc += Hs[r * n_tx + t] * W[t][L];
+          HW[r][L] = acc;
+        }
+      }
+
+      if (ri == 1) {
+        const double hw_sq = creal(HW[0][0]) * creal(HW[0][0])
+                           + cimag(HW[0][0]) * cimag(HW[0][0])
+                           + creal(HW[1][0]) * creal(HW[1][0])
+                           + cimag(HW[1][0]) * cimag(HW[1][0]);
+        cap += log(1.0 + snr_per_layer_pmi * hw_sq);
+      } else {
+        /* M = (HW)ᴴ × HW, 2×2 Hermitian. */
+        const double m00 = creal(HW[0][0]) * creal(HW[0][0]) + cimag(HW[0][0]) * cimag(HW[0][0])
+                         + creal(HW[1][0]) * creal(HW[1][0]) + cimag(HW[1][0]) * cimag(HW[1][0]);
+        const double m11 = creal(HW[0][1]) * creal(HW[0][1]) + cimag(HW[0][1]) * cimag(HW[0][1])
+                         + creal(HW[1][1]) * creal(HW[1][1]) + cimag(HW[1][1]) * cimag(HW[1][1]);
+        const double _Complex m01 = conj(HW[0][0]) * HW[0][1]
+                                  + conj(HW[1][0]) * HW[1][1];
+        const double tr = m00 + m11;
+        const double dt = m00 * m11
+                          - (creal(m01) * creal(m01) + cimag(m01) * cimag(m01));
+        /* det(I + α·M) = 1 + α·tr + α²·det */
+        const double det_eye_plus_alphaM = 1.0
+            + snr_per_layer_pmi * tr
+            + snr_per_layer_pmi * snr_per_layer_pmi * dt;
+        if (det_eye_plus_alphaM > 0.0)
+          cap += log(det_eye_plus_alphaM);
+      }
+    }
+    if (cap > best_metric) {
+      best_metric = cap;
+      best_pm_idx = pm_idx;
+    }
+  }
+  pm_idx_to_xfields(best_pm_idx, ri, &csi_out->pmi_x1, &csi_out->pmi_x2);
 }
 
 /* RI distribution counters — accumulated by the CQI worker via
@@ -1408,6 +1869,125 @@ void macemu_channel_generate_srs(c16_t *channel_matrix,
     return;
   }
 
+  /* CDL UE branch: real per-PRG channel from the CDL model, with the
+   * per-gNB-RX phase mismatch applied (matches what a 5G NR gNB would
+   * observe via SRS under the configured RF calibration quality —
+   * reciprocity_alpha controls the magnitude of D_g_rx). For UL, the
+   * channel coefficient from UE antenna u to gNB antenna g is, by
+   * reciprocity, the same as H_dl[u, g] (because the air-interface
+   * channel A is TDD-reciprocal at the antenna-pair level). We add
+   * D_g_rx[g] to model the gNB-side TX/RX RF chain mismatch — see
+   * macemu_channel.h's reciprocity_alpha comment. */
+  if (ue_id < MACEMU_MAX_UES
+      && macemu_chan.ue_channels[ue_id].cdl_state != NULL) {
+    const macemu_ue_channel_t *uc = &macemu_chan.ue_channels[ue_id];
+    const macemu_cdl_state_t *cdl = uc->cdl_state;
+    const int n_tx_dl = cdl->n_tx;
+    /* Defensive: macemu_gnb sets num_gnb_antennas = pusch_AntennaPorts
+     * which we cap at the DL TX count when building the channel here. */
+    const int n_gnb_use = (num_gnb_antennas < (uint16_t)n_tx_dl)
+                          ? num_gnb_antennas : (uint16_t)n_tx_dl;
+    const int n_ue_use  = (num_ue_ports < (uint16_t)cdl->n_rx)
+                          ? num_ue_ports  : (uint16_t)cdl->n_rx;
+
+    /* Hoist Jakes envelope + Doppler bias once (same pattern as
+     * compute_wb_csi / mimo_bler_snr_eff_db). */
+    double _Complex alpha[JAKES_MAX_TAPS];
+    jakes_fader_evaluate(&cdl->fader, time_s, alpha);
+    double _Complex alpha_eff[JAKES_MAX_TAPS];
+    for (int c = 0; c < cdl->n_clusters; c++) {
+      const double dop = 2.0 * M_PI * cdl->doppler_bias_hz[c] * time_s;
+      alpha_eff[c] = alpha[c] * (cos(dop) + I * sin(dop));
+    }
+
+    /* Two-pass: 1) compute all per-(prg, u, g) complex H values, track
+     * the max magnitude for c16_t scaling. 2) scale + round. Stack-
+     * resident buffer; sized for the supported bounds (≤ 106 PRGs × 4 UE
+     * ant × 8 gNB ant ≈ 27 KB worst case). */
+    const uint32_t total = (uint32_t)num_prgs * num_ue_ports * num_gnb_antennas;
+    static __thread double _Complex h_buf[MACEMU_MAX_PRB * 4 * 8];
+    AssertFatal(total <= sizeof(h_buf) / sizeof(h_buf[0]),
+                "[MACEMU CHAN] SRS h_buf too small: total=%u\n", total);
+
+    double max_h_mag = 0.0;
+    for (uint16_t pI = 0; pI < num_prgs; pI++) {
+      /* PRG center SC — pick the middle of the PRG's PRB range. */
+      const int prg_center_prb = srs_start_rb + pI * prg_size + prg_size / 2;
+      const int sc_center = prg_center_prb * 12 + 6;
+      double _Complex H[8 * 4]; /* up to n_rx_ue × n_tx_gnb = 2×4 */
+      macemu_cdl_compute_h_sc(cdl, alpha_eff, time_s, sc_center, H);
+
+      for (uint16_t uI = 0; uI < num_ue_ports; uI++) {
+        for (uint16_t gI = 0; gI < num_gnb_antennas; gI++) {
+          double _Complex h = 0;
+          if (uI < (uint16_t)n_ue_use && gI < (uint16_t)n_gnb_use) {
+            /* H_dl layout: H[r * n_tx + t] = H_dl[r=uI, t=gI]. By
+             * reciprocity this is A[uI, gI] which is also the UL
+             * coefficient from UE ant uI to gNB ant gI (pre-mismatch). */
+            const double _Complex h_air = H[uI * n_tx_dl + gI];
+            /* Apply per-gNB-antenna RX phase mismatch. With alpha=1
+             * gnb_rx_rf_phase[g] == 1 so this is a no-op. */
+            h = macemu_chan.gnb_rx_rf_phase[gI] * h_air;
+          }
+          const uint32_t idx = (uint32_t)uI * num_gnb_antennas * num_prgs
+                              + (uint32_t)gI * num_prgs + pI;
+          h_buf[idx] = h;
+          const double mag = cabs(h);
+          if (mag > max_h_mag) max_h_mag = mag;
+        }
+      }
+    }
+
+    /* Scale to c16_t: max |H| → 32767. Matches the rfsim convention so
+     * gNB FAPI processing sees the same normalization as for Jakes UEs. */
+    const double scale = max_h_mag > 0.0 ? 32767.0 / max_h_mag : 1.0;
+    for (uint32_t i = 0; i < total; i++) {
+      const double r = creal(h_buf[i]) * scale;
+      const double m = cimag(h_buf[i]) * scale;
+      const int32_t ri = (int32_t)round(r);
+      const int32_t mi = (int32_t)round(m);
+      channel_matrix[i].r = (int16_t)(ri >  32767 ? 32767 : (ri < -32768 ? -32768 : ri));
+      channel_matrix[i].i = (int16_t)(mi >  32767 ? 32767 : (mi < -32768 ? -32768 : mi));
+    }
+
+    /* SRS estimation noise — same model as the Jakes branch
+     * (σ_real = SRS_NOISE_A / √SNR_per_port, c16_t units), extended to the
+     * multi-port matrix. The original SRS_NOISE_A was calibrated with
+     * N_AP=1 from nr_srssim; for N_AP>1 we scale per-port SNR by 1/N_AP
+     * since UE TX power is split across antenna ports. Noise is injected
+     * independently per (uI, gI, pI) — each entry comes from an LS
+     * estimate on its own CDM-separated SRS sequence. */
+    if (macemu_chan.srs_noise_enabled && max_h_mag > 0.0) {
+      AssertFatal(!macemu_chan.srs_power_control,
+                  "[MACEMU SRS] SRS power control + CDL not supported "
+                  "(noise model calibrated for hardcoded AMP=%d only)\n",
+                  SRS_NOISE_AMP);
+      const int srs_n_rb = num_prgs * prg_size;
+      const double snr_total = compute_ul_snr_avg_linear(uc, SRS_UE_TX_POWER_NO_PC_DBM, srs_n_rb);
+      const double snr_per_port = snr_total / (double)num_ue_ports;
+      const double sigma_real = SRS_NOISE_A / sqrt(snr_per_port);
+      const double sigma_macemu = sigma_real * 32767.0
+                                  / ((double)SRS_NOISE_AMP * max_h_mag);
+      uint32_t *prng = &macemu_chan.ue_channels[ue_id].prng_state;
+      for (uint32_t i = 0; i < total; i++) {
+        const double nr = sigma_macemu * macemu_xorshift_randn(prng);
+        const double ni = sigma_macemu * macemu_xorshift_randn(prng);
+        int32_t new_r = channel_matrix[i].r + (int32_t)round(nr);
+        int32_t new_i = channel_matrix[i].i + (int32_t)round(ni);
+        channel_matrix[i].r = (int16_t)(new_r > 32767 ? 32767 : (new_r < -32768 ? -32768 : new_r));
+        channel_matrix[i].i = (int16_t)(new_i > 32767 ? 32767 : (new_i < -32768 ? -32768 : new_i));
+      }
+      LOG_D(MAC, "[MACEMU CHAN] UE %d CDL SRS noise: SNR_port=%.1f dB σ_macemu=%.1f "
+                 "max_h=%.4f (N_ap=%d)\n",
+            ue_id, 10.0 * log10(snr_per_port), sigma_macemu, max_h_mag, num_ue_ports);
+    }
+
+    LOG_D(MAC, "[MACEMU CHAN] UE %d CDL SRS: t=%.4f start_rb=%d ng=%d nu=%d "
+               "max|H|=%.4f H[0]=(%d,%d)\n",
+          ue_id, time_s, srs_start_rb, num_gnb_antennas, num_ue_ports,
+          max_h_mag, channel_matrix[0].r, channel_matrix[0].i);
+    return;
+  }
 
   /* Perfect channel fallback: identity-like, max amplitude. Used when
    * no fading model is configured for this UE (neither TDL Jakes nor
@@ -1444,9 +2024,358 @@ bool macemu_channel_compute_cfr(uint8_t ue_id, double time_s,
   return true;
 }
 
+/* Spec-faithful MIMO BLER for CDL UEs (rank ≥ 1, non-identity PMI).
+ *
+ * Implements the 3GPP system-simulator MIMO link-to-system mapping
+ * for the PDSCH BLER decision:
+ *
+ *   - Channel model: 3GPP TR 38.901 v17.0.0 §7.7.1 CDL — already
+ *     realized by macemu_cdl_compute_h_sc()
+ *   - Codebook precoder: 3GPP TS 38.214 v17 §5.2.2.2.1 Type-I
+ *     single-panel — gNB-chosen W (RC.nrmac[0]->config[0].pmi_list,
+ *     exposed via macemu_channel_set_pmi_codebook). c16_t weights
+ *     undone by c16_to_cdouble (un-scaling by SHRT_MAX from
+ *     gnb_config.c:convert_precoder_weight).
+ *   - Equal-power-per-layer allocation: 3GPP TS 38.211 v17 §6.3.1.3
+ *     codeword-to-layer mapping + §6.3.1.5 antenna-port mapping
+ *     (each of the R layers carries P_total / R).
+ *   - Post-MMSE per-layer SINR (text below): standard linear-detector
+ *     analysis, e.g. Tse & Viswanath, "Fundamentals of Wireless
+ *     Communication" §8.3.3, or 3GPP TR 36.829 v11.1.0 §5.2.1 (LTE
+ *     L2S MIMO mapping; the formula is unchanged for NR).
+ *   - EESM aggregation: Brueninghaus et al., "Link Performance
+ *     Models for System Level Simulations of Broadband Radio Access
+ *     Systems," IEEE PIMRC 2005 (β_MCS table per 3GPP TR 38.802
+ *     calibrations).
+ *
+ * Per-layer MMSE post-equalizer SINR derivation:
+ *   Receive:   y = H_eff x + n,   H_eff = H · W  (n_rx × R)
+ *              E[xxᴴ] = (P_total/R) · I_R,   E[nnᴴ] = N_0 · I_n_rx
+ *   MMSE filter:  G = (P_total/R) · H_effᴴ · (H_eff (P_total/R) H_effᴴ
+ *                                              + N_0 I_n_rx)⁻¹
+ *   Define M̃ = I_R + (SNR_total/R) · H_effᴴ H_eff,  SNR_total = P_total/N_0
+ *   Per-layer SINR:   γ_l = (M̃⁻¹)_{l,l}⁻¹ − 1
+ *   (Equivalent to Tse-Viswanath Eq. 8.66 after rearrangement.)
+ *
+ * For the supported 4-TX × 2-RX scope, M̃ is 2×2 Hermitian and we
+ * close-form invert it (det / diagonal element). Returns the EESM
+ * effective SNR in dB.
+ *
+ * Per-PRB granularity (one H sample at the PRB-center SC) instead of
+ * per-RE: at our DS values (10-300 ns) intra-PRB coherence keeps the
+ * SINR essentially constant within a PRB; per-PRB keeps the BLER
+ * worker at ~20% of one core under N=64 load. Per-RE would 12× the
+ * work without changing the BLER outcome materially. */
+static double mimo_bler_snr_eff_db(const macemu_cdl_state_t *cdl,
+                                    int n_rx, int n_tx, int n_layers,
+                                    const double _Complex W[8][2],
+                                    double time_s,
+                                    uint16_t start_prb, uint16_t num_prbs,
+                                    double snr_total_lin, int mcs)
+{
+  /* Hoist Jakes envelope + Doppler bias once per call. */
+  double _Complex alpha[JAKES_MAX_TAPS];
+  jakes_fader_evaluate(&cdl->fader, time_s, alpha);
+  double _Complex alpha_eff[JAKES_MAX_TAPS];
+  for (int c = 0; c < cdl->n_clusters; c++) {
+    const double dop = 2.0 * M_PI * cdl->doppler_bias_hz[c] * time_s;
+    alpha_eff[c] = alpha[c] * (cos(dop) + I * sin(dop));
+  }
 
+  const double beta = eesm_beta_table1[mcs];
+  if (beta <= 0)
+    return -INFINITY;
 
+  const double inv_R = 1.0 / (double)n_layers;
+  const double alpha_snr = snr_total_lin * inv_R;
+  /* Log-sum-exp shift state: track max, accumulate exp(-γ_l - max). */
+  double x_max = -INFINITY;
+  static __thread double x_buf[MACEMU_MAX_PRB * 2];
+  int n_x = 0;
 
+  /* Pass 1: collect per-(PRB, layer) per-MCS exponents x_lk = -γ_lk/β. */
+  for (int p = 0; p < num_prbs; p++) {
+    const int sc_center = (start_prb + p) * 12 + 6;
+    double _Complex H[8]; /* n_rx × n_tx, up to 2×4 */
+    macemu_cdl_compute_h_sc(cdl, alpha_eff, time_s, sc_center, H);
+
+    /* M_hh = Hᴴ H (n_tx × n_tx Hermitian). Compute only the n_tx × n_tx
+     * entries we need. For n_rx=2 this is cheap. */
+    double _Complex M_hh[4][4];
+    for (int t1 = 0; t1 < n_tx; t1++) {
+      for (int t2 = 0; t2 < n_tx; t2++) {
+        double _Complex acc = 0;
+        for (int r = 0; r < n_rx; r++)
+          acc += conj(H[r * n_tx + t1]) * H[r * n_tx + t2];
+        M_hh[t1][t2] = acc;
+      }
+    }
+
+    /* M_eff = Wᴴ M_hh W (n_layers × n_layers Hermitian).
+     * T = M_hh W (n_tx × n_layers). */
+    double _Complex T[4][2];
+    for (int t = 0; t < n_tx; t++) {
+      for (int l = 0; l < n_layers; l++) {
+        double _Complex acc = 0;
+        for (int k = 0; k < n_tx; k++)
+          acc += M_hh[t][k] * W[k][l];
+        T[t][l] = acc;
+      }
+    }
+    double _Complex M_eff[2][2] = {{0}};
+    for (int l1 = 0; l1 < n_layers; l1++) {
+      for (int l2 = 0; l2 < n_layers; l2++) {
+        double _Complex acc = 0;
+        for (int t = 0; t < n_tx; t++)
+          acc += conj(W[t][l1]) * T[t][l2];
+        M_eff[l1][l2] = acc;
+      }
+    }
+
+    /* M̃ = I_R + α · M_eff, with α = SNR_total / R. */
+    if (n_layers == 1) {
+      const double m_eff_00 = creal(M_eff[0][0]);
+      const double gamma = alpha_snr * m_eff_00; /* SISO equivalent */
+      const double x = -gamma / beta;
+      if (x > x_max) x_max = x;
+      x_buf[n_x++] = x;
+    } else {
+      const double m00 = 1.0 + alpha_snr * creal(M_eff[0][0]);
+      const double m11 = 1.0 + alpha_snr * creal(M_eff[1][1]);
+      const double _Complex m01 = alpha_snr * M_eff[0][1];
+      const double det_M_tilde = m00 * m11
+          - (creal(m01) * creal(m01) + cimag(m01) * cimag(m01));
+      /* Guard against numerical zero/negative det (shouldn't happen for
+       * positive-def matrix, but floor for safety). */
+      const double det_safe = det_M_tilde > 1e-12 ? det_M_tilde : 1e-12;
+      /* γ_l = det / M̃_{ll} − 1 */
+      const double gamma_0 = det_safe / m11 - 1.0;
+      const double gamma_1 = det_safe / m00 - 1.0;
+      const double x0 = -gamma_0 / beta;
+      const double x1 = -gamma_1 / beta;
+      if (x0 > x_max) x_max = x0;
+      if (x1 > x_max) x_max = x1;
+      x_buf[n_x++] = x0;
+      x_buf[n_x++] = x1;
+    }
+  }
+
+  if (n_x == 0)
+    return -INFINITY;
+
+  /* EESM aggregation. */
+  double sum_shifted = 0.0;
+  for (int i = 0; i < n_x; i++)
+    sum_shifted += exp(x_buf[i] - x_max);
+  const double log_mean = x_max + log(sum_shifted / (double)n_x);
+  const double snr_eff_lin = -beta * log_mean;
+  if (snr_eff_lin <= 0) return -INFINITY;
+  return 10.0 * log10(snr_eff_lin);
+}
+
+/* UL precoder lookup: shared TS 38.211 tables (NR_MAC_COMMON/nr_ul_codebook.h). */
+static bool ul_codebook_W(int n_tx_ue, int n_layers, int tpmi,
+                           double _Complex W[2][2])
+{
+  return nr_ul_codebook_get_W(n_tx_ue, n_layers, tpmi, W);
+}
+
+/* UL SIMO BLER fallback for CDL UEs (1-TX UE × n_rx-gNB).
+ *
+ * UL channel is the TDD-reciprocal of DL (TS 38.211 §6.4 / §38.213
+ * SRS-based reciprocity model). For our 4-TX gNB DL × 2-RX UE,
+ * UL uses pusch_AntennaPorts=2 of the gNB's antennas as RX. For a
+ * single-antenna UE, reciprocity gives:
+ *
+ *   H_ul[k]_{g, u} = H_dl[k]_{u, g}     (g = gNB ant, u = UE ant)
+ *
+ * Restricting to UE TX antenna 0 + first n_rx_ul gNB antennas:
+ *
+ *   h_ul[k] = [ H_dl[k][0, 0], H_dl[k][0, 1], ... ]ᵀ   (n_rx_ul × 1)
+ *
+ * Post-MRC effective SINR (Tse & Viswanath §3.3.2):
+ *
+ *   γ(k) = SNR_total · ‖h_ul[k]‖²
+ *
+ * Then EESM across PRBs with the MCS's β. Returns SNR_eff in dB.
+ *
+ * The 2-RX MRC delivers ~3 dB diversity gain over flat link budget
+ * AND adds realistic frequency-selective variance — this is what
+ * was missing in the flat-SNR UL path. TPC closed-loop (which
+ * estimates SNR via compute_ul_snr_avg_linear) stays flat for now,
+ * creating a realistic gNB-estimate-vs-actual mismatch that OLLA
+ * has to ride out (matches deployed UL behavior). */
+static double simo_ul_bler_snr_eff_db(const macemu_cdl_state_t *cdl,
+                                       int n_rx_ul,
+                                       double time_s,
+                                       uint16_t start_prb, uint16_t num_prbs,
+                                       double snr_total_lin, int mcs)
+{
+  /* Hoist Jakes envelope + Doppler bias (same as DL path). */
+  double _Complex alpha[JAKES_MAX_TAPS];
+  jakes_fader_evaluate(&cdl->fader, time_s, alpha);
+  double _Complex alpha_eff[JAKES_MAX_TAPS];
+  for (int c = 0; c < cdl->n_clusters; c++) {
+    const double dop = 2.0 * M_PI * cdl->doppler_bias_hz[c] * time_s;
+    alpha_eff[c] = alpha[c] * (cos(dop) + I * sin(dop));
+  }
+
+  const double beta = eesm_beta_table1[mcs];
+  if (beta <= 0)
+    return -INFINITY;
+
+  const int n_tx_dl = cdl->n_tx; /* gNB TX in DL = potential UL RX pool */
+  /* Clamp: UL uses min(n_rx_ul, n_tx_dl) gNB antennas (first n_rx_ul). */
+  const int rx_active = (n_rx_ul < n_tx_dl) ? n_rx_ul : n_tx_dl;
+
+  static __thread double x_buf[MACEMU_MAX_PRB];
+  double x_max = -INFINITY;
+  int n_x = 0;
+
+  for (int p = 0; p < num_prbs; p++) {
+    const int sc_center = (start_prb + p) * 12 + 6;
+    double _Complex H[8]; /* H_dl: n_rx_ue × n_tx_gnb, up to 2×4 */
+    macemu_cdl_compute_h_sc(cdl, alpha_eff, time_s, sc_center, H);
+
+    /* h_ul[g] = H_dl[u=0, g] for g ∈ [0, rx_active).
+     * Frobenius squared ‖h_ul[k]‖² = Σ_g |H_dl[0, g]|² . */
+    double norm_sq = 0.0;
+    for (int g = 0; g < rx_active; g++) {
+      const double _Complex h = H[0 * n_tx_dl + g];
+      norm_sq += creal(h) * creal(h) + cimag(h) * cimag(h);
+    }
+
+    const double gamma_k = snr_total_lin * norm_sq;
+    const double x = -gamma_k / beta;
+    if (x > x_max) x_max = x;
+    if (n_x < (int)(sizeof(x_buf) / sizeof(x_buf[0])))
+      x_buf[n_x++] = x;
+  }
+
+  if (n_x == 0)
+    return -INFINITY;
+
+  double sum_shifted = 0.0;
+  for (int i = 0; i < n_x; i++)
+    sum_shifted += exp(x_buf[i] - x_max);
+  const double log_mean = x_max + log(sum_shifted / (double)n_x);
+  const double snr_eff_lin = -beta * log_mean;
+  if (snr_eff_lin <= 0) return -INFINITY;
+  return 10.0 * log10(snr_eff_lin);
+}
+
+/* UL MIMO BLER for 2-TX UE × 2-RX gNB. Same shape as the DL MIMO path
+ * (mimo_bler_snr_eff_db) but with the UL codebook (TS 38.211 Tables
+ * 6.3.1.5-3 / -4) instead of OAI's DL pmi_list, and rank ≤ 2 fixed by
+ * UE TX antenna count.
+ *
+ * Per PRB k:
+ *   H_ul[k]_{g, u}  =  D_g_rx[g] · H_dl[k]^T_{g, u}   (reciprocity + RF
+ *                                                      mismatch from
+ *                                                      step A)
+ *   H_eff_ul[k]      =  H_ul[k] · W_TPMI    (n_rx_gnb × n_layers)
+ *   M̃[k]            =  I + (SNR/R) · H_effᴴ H_eff
+ *   γ_l(k)           =  (M̃⁻¹)_{ll}⁻¹ − 1   (MMSE per-layer SINR)
+ *
+ * Then EESM over (PRB × layer) with the MCS's β. Returns SNR_eff dB. */
+static double mimo_ul_bler_snr_eff_db(const macemu_cdl_state_t *cdl,
+                                       int n_rx_gnb, int n_tx_ue,
+                                       int n_layers,
+                                       const double _Complex W[2][2],
+                                       double time_s,
+                                       uint16_t start_prb, uint16_t num_prbs,
+                                       double snr_total_lin, int mcs)
+{
+  double _Complex alpha[JAKES_MAX_TAPS];
+  jakes_fader_evaluate(&cdl->fader, time_s, alpha);
+  double _Complex alpha_eff[JAKES_MAX_TAPS];
+  for (int c = 0; c < cdl->n_clusters; c++) {
+    const double dop = 2.0 * M_PI * cdl->doppler_bias_hz[c] * time_s;
+    alpha_eff[c] = alpha[c] * (cos(dop) + I * sin(dop));
+  }
+
+  const double beta = eesm_beta_table1[mcs];
+  if (beta <= 0)
+    return -INFINITY;
+
+  const int n_tx_dl = cdl->n_tx; /* gNB-TX-DL = UL-RX antenna pool */
+  /* Clamp gNB RX usage to min(n_rx_gnb, n_tx_dl). */
+  const int rx_active = (n_rx_gnb < n_tx_dl) ? n_rx_gnb : n_tx_dl;
+
+  const double alpha_snr = snr_total_lin / (double)n_layers;
+
+  static __thread double x_buf[MACEMU_MAX_PRB * 2];
+  double x_max = -INFINITY;
+  int n_x = 0;
+
+  for (int p = 0; p < num_prbs; p++) {
+    const int sc_center = (start_prb + p) * 12 + 6;
+    double _Complex H_dl[8]; /* up to n_rx_ue × n_tx_gnb = 2×4 */
+    macemu_cdl_compute_h_sc(cdl, alpha_eff, time_s, sc_center, H_dl);
+
+    /* H_ul[g, u] = D_g_rx[g] · H_dl[u, g]. We compute H_eff = H_ul · W
+     * directly without materializing H_ul. */
+    double _Complex H_eff[2][2] = {{0}};
+    for (int g = 0; g < rx_active; g++) {
+      const double _Complex d_g = macemu_chan.gnb_rx_rf_phase[g];
+      for (int l = 0; l < n_layers; l++) {
+        double _Complex acc = 0;
+        for (int u = 0; u < n_tx_ue; u++) {
+          /* H_ul[g, u] = d_g · H_dl[u, g]   (H_dl row=u, col=g) */
+          const double _Complex h_ul_gu = d_g * H_dl[u * n_tx_dl + g];
+          acc += h_ul_gu * W[u][l];
+        }
+        H_eff[g][l] = acc;
+      }
+    }
+
+    /* M_eff = H_effᴴ H_eff (n_layers × n_layers Hermitian). */
+    double _Complex M_eff[2][2] = {{0}};
+    for (int l1 = 0; l1 < n_layers; l1++) {
+      for (int l2 = 0; l2 < n_layers; l2++) {
+        double _Complex acc = 0;
+        for (int g = 0; g < rx_active; g++)
+          acc += conj(H_eff[g][l1]) * H_eff[g][l2];
+        M_eff[l1][l2] = acc;
+      }
+    }
+
+    if (n_layers == 1) {
+      const double m00 = creal(M_eff[0][0]);
+      const double gamma = alpha_snr * m00;
+      const double x = -gamma / beta;
+      if (x > x_max) x_max = x;
+      x_buf[n_x++] = x;
+    } else {
+      /* 2×2 M̃ = I + α·M_eff, closed-form inverse. */
+      const double m00 = 1.0 + alpha_snr * creal(M_eff[0][0]);
+      const double m11 = 1.0 + alpha_snr * creal(M_eff[1][1]);
+      const double _Complex m01 = alpha_snr * M_eff[0][1];
+      const double det_M = m00 * m11
+          - (creal(m01) * creal(m01) + cimag(m01) * cimag(m01));
+      const double det_safe = det_M > 1e-12 ? det_M : 1e-12;
+      const double gamma_0 = det_safe / m11 - 1.0;
+      const double gamma_1 = det_safe / m00 - 1.0;
+      const double x0 = -gamma_0 / beta;
+      const double x1 = -gamma_1 / beta;
+      if (x0 > x_max) x_max = x0;
+      if (x1 > x_max) x_max = x1;
+      x_buf[n_x++] = x0;
+      x_buf[n_x++] = x1;
+    }
+  }
+
+  if (n_x == 0)
+    return -INFINITY;
+
+  double sum_shifted = 0.0;
+  for (int i = 0; i < n_x; i++)
+    sum_shifted += exp(x_buf[i] - x_max);
+  const double log_mean = x_max + log(sum_shifted / (double)n_x);
+  const double snr_eff_lin = -beta * log_mean;
+  if (snr_eff_lin <= 0) return -INFINITY;
+  return 10.0 * log10(snr_eff_lin);
+}
 
 /* Per-RB per-layer MMSE SINRs from the SNR-independent Gram entries
  * A = Re(M00), B = Re(M11), Cx = M01 of H_effᴴH_eff, replicating the
@@ -1651,7 +2580,68 @@ bool macemu_channel_block_error(uint8_t ue_id, bool is_downlink,
                                : compute_ul_snr_avg_linear(ue, ul_tx_power_dbm, num_prbs);
   double snr_eff_db;
 
+  /* UL CDL path: dispatches between SIMO and 2×2 MIMO with a TPMI
+   * codebook. A valid 2-TX codebook selection uses the MIMO path;
+   * otherwise, fall through to the SIMO MRC path. */
+  if (!is_downlink && ue->cdl_state != NULL && snr_avg > 0) {
+    const int n_rx_ul = macemu_chan.nb_antennas_rx;
+    /* The MIMO path requires a 2-TX UE, at least one scheduled layer,
+     * and a valid 2-TX codebook precoder. */
+    const int n_tx_ue = MACEMU_UE_ANTENNA_PORTS;
+    if (n_rx_ul >= 1 && n_tx_ue == 2 && ul_n_layers >= 1) {
+      double _Complex W[2][2];
+      if (ul_codebook_W(n_tx_ue, ul_n_layers, ul_tpmi, W)) {
+        snr_eff_db = mimo_ul_bler_snr_eff_db(ue->cdl_state, n_rx_ul, n_tx_ue,
+                                              ul_n_layers, W, time_s,
+                                              start_prb, num_prbs, snr_avg, mcs);
+        if (!isfinite(snr_eff_db))
+          snr_eff_db = -50.0;
+        goto chase_and_bler;
+      }
+      /* Codebook lookup failed (e.g., TPMI out of range) — fall back. */
+    }
+    /* SIMO fallback for unsupported or invalid codebook parameters. */
+    if (n_rx_ul >= 1) {
+      snr_eff_db = simo_ul_bler_snr_eff_db(ue->cdl_state, n_rx_ul, time_s,
+                                            start_prb, num_prbs, snr_avg, mcs);
+      if (!isfinite(snr_eff_db))
+        snr_eff_db = -50.0;
+      goto chase_and_bler;
+    }
+  }
 
+  /* Spec-faithful MIMO path: DL CDL UE with rank ≥ 1 and a non-identity
+   * PMI that came from the codebook search. Applies W to per-PRB H,
+   * computes per-layer post-MMSE SINR, EESMs across (PRB × layer).
+   * Falls through to the legacy scalar paths below if any condition
+   * doesn't hold. */
+  if (is_downlink && ue->cdl_state != NULL && n_layers >= 1
+      && pm_index > 0 && g_pmi_book.initialized
+      && n_layers <= g_pmi_book.max_layers && snr_avg > 0) {
+    const int rank_idx = n_layers - 1;
+    const int rank_start = g_pmi_book.rank_offset[rank_idx];
+    const int rank_size  = g_pmi_book.rank_size[rank_idx];
+    if (pm_index >= rank_start && pm_index < rank_start + rank_size) {
+      const nfapi_nr_pm_pdu_t *pm = &g_pmi_book.pmi_pdu[pm_index];
+      const int n_tx = ue->cdl_state->n_tx;
+      const int n_rx = ue->cdl_state->n_rx;
+      if (pm->num_ant_ports == n_tx && pm->numLayers == n_layers) {
+        /* Convert codebook W from c16_t to double complex, laid out
+         * as W[port][layer]. */
+        double _Complex W[8][2] = {{0}};
+        for (int L = 0; L < n_layers; L++)
+          for (int P = 0; P < n_tx; P++)
+            W[P][L] = c16_to_cdouble(pm->weights[L][P]);
+        snr_eff_db = mimo_bler_snr_eff_db(ue->cdl_state, n_rx, n_tx,
+                                           n_layers, W, time_s,
+                                           start_prb, num_prbs,
+                                           snr_avg, mcs);
+        if (!isfinite(snr_eff_db))
+          snr_eff_db = -50.0;
+        goto chase_and_bler;
+      }
+    }
+  }
 
   const macemu_jakes_fader_t *f = &macemu_chan.ue_faders[ue_id];
   if (f->initialized) {
@@ -1699,6 +2689,8 @@ bool macemu_channel_block_error(uint8_t ue_id, bool is_downlink,
     snr_eff_db = (snr_avg > 0) ? 10.0 * log10(snr_avg) : -50.0;
   }
 
+chase_and_bler:
+  ;
   /* Radio-profile curve displacement (b_m): applied to each transmission's
    * effective SNR at the ACK/NACK decision only; synthesized measurements
    * do not see it (see macemu_radio_profile_t). */
@@ -1790,13 +2782,30 @@ uint8_t macemu_channel_ul_genie_mcs(uint8_t ue_id, double time_s,
   if (snr_avg <= 0)
     return 0;
 
+  /* UL codebook precoder (MCS-independent), matching block_error's UL branch. */
+  const int n_rx_ul = macemu_chan.nb_antennas_rx;
+  const int n_tx_ue = MACEMU_UE_ANTENNA_PORTS;
+  bool have_W = false;
+  double _Complex W[2][2];
+  if (ue->cdl_state != NULL && n_rx_ul >= 1 && ul_n_layers >= 1)
+    have_W = ul_codebook_W(n_tx_ue, ul_n_layers, ul_tpmi, W);
+
   for (int mcs = MACEMU_MAX_MCS - 1; mcs >= 0; mcs--) {
     const macemu_richards_params_t *rp = &macemu_chan.bler_params[dir][mcs_table][nprb][mcs];
     if (!rp->valid)
       continue;
 
     double snr_eff_db;
-    {
+    if (ue->cdl_state != NULL) {
+      if (have_W)
+        snr_eff_db = mimo_ul_bler_snr_eff_db(ue->cdl_state, n_rx_ul, n_tx_ue, ul_n_layers, W,
+                                             time_s, start_prb, num_prbs, snr_avg, mcs);
+      else
+        snr_eff_db = simo_ul_bler_snr_eff_db(ue->cdl_state, n_rx_ul, time_s,
+                                             start_prb, num_prbs, snr_avg, mcs);
+      if (!isfinite(snr_eff_db))
+        snr_eff_db = -50.0;
+    } else {
       const macemu_jakes_fader_t *f = &macemu_chan.ue_faders[ue_id];
       if (f->initialized && f->jakes.n_taps > 0) {
         double complex cir[MACEMU_MAX_TAPS];

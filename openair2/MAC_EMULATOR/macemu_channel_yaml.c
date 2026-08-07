@@ -197,7 +197,118 @@ static int parse_pathloss_models(yaml_parser_t *parser)
   return 0;
 }
 
+static int parse_one_fading_profile(yaml_parser_t *parser, const char *name)
+{
+  if (macemu_chan.num_fading_profiles >= MACEMU_MAX_FADING_PROFILES) {
+    LOG_E(MAC, "[MACEMU CHAN] Too many fading profiles\n"); return -1;
+  }
+  macemu_fading_profile_t *fp = &macemu_chan.fading_profiles[macemu_chan.num_fading_profiles];
+  memset(fp, 0, sizeof(*fp));
+  snprintf(fp->name, MACEMU_MAX_NAME, "%s", name);
 
+  yaml_event_t ev;
+  char v[64];
+  while (next_event(parser, &ev)) {
+    if (ev.type == YAML_MAPPING_END_EVENT) { yaml_event_delete(&ev); break; }
+    if (ev.type != YAML_SCALAR_EVENT) { yaml_event_delete(&ev); continue; }
+    const char *key = (const char *)ev.data.scalar.value;
+
+    if (strcmp(key, "type") == 0) {
+      yaml_event_delete(&ev);
+      if (read_scalar(parser, v, sizeof(v))) {
+        if (strcmp(v, "tdl") == 0) fp->is_cdl = 0;
+        else if (strcmp(v, "cdl") == 0) fp->is_cdl = 1;
+        else LOG_W(MAC, "[MACEMU CHAN] Unknown fading type '%s' (supported: tdl, cdl)\n", v);
+      }
+    } else if (strcmp(key, "tap_profile") == 0) {
+      yaml_event_delete(&ev);
+      if (read_scalar(parser, v, sizeof(v))) {
+        fp->tap_profile = macemu_find_tap_profile(v);
+        if (!fp->tap_profile)
+          LOG_E(MAC, "[MACEMU CHAN] Unknown tap_profile '%s'\n", v);
+      }
+    } else if (strcmp(key, "doppler_hz") == 0) {
+      yaml_event_delete(&ev);
+      if (read_scalar(parser, v, sizeof(v))) fp->doppler_hz = strtod(v, NULL);
+    } else if (strcmp(key, "channel_seed") == 0) {
+      yaml_event_delete(&ev);
+      if (read_scalar(parser, v, sizeof(v))) fp->channel_seed = (uint32_t)strtoul(v, NULL, 0);
+    } else if (strcmp(key, "cdl_profile") == 0) {
+      yaml_event_delete(&ev);
+      if (read_scalar(parser, v, sizeof(v))) {
+        char c = v[0];
+        if (c >= 'a' && c <= 'e') c -= 32;
+        if (c >= 'A' && c <= 'E') fp->cdl_profile = c;
+        else LOG_E(MAC, "[MACEMU CHAN] Invalid cdl_profile '%s' (must be A..E)\n", v);
+      }
+    } else if (strcmp(key, "delay_spread_ns") == 0) {
+      yaml_event_delete(&ev);
+      if (read_scalar(parser, v, sizeof(v))) fp->delay_spread_ns = strtod(v, NULL);
+    } else if (strcmp(key, "intermittent") == 0) {
+      yaml_event_delete(&ev);
+      if (read_scalar(parser, v, sizeof(v)))
+        fp->intermittent = (strcmp(v, "true") == 0 || strcmp(v, "1") == 0);
+    } else if (strcmp(key, "pause_beta") == 0) {
+      yaml_event_delete(&ev);
+      if (read_scalar(parser, v, sizeof(v))) fp->pause_beta = strtod(v, NULL);
+    } else if (strcmp(key, "pause_min_s") == 0) {
+      yaml_event_delete(&ev);
+      if (read_scalar(parser, v, sizeof(v))) fp->pause_min_s = strtod(v, NULL);
+    } else if (strcmp(key, "pause_max_s") == 0) {
+      yaml_event_delete(&ev);
+      if (read_scalar(parser, v, sizeof(v))) fp->pause_max_s = strtod(v, NULL);
+    } else if (strcmp(key, "move_mean_s") == 0) {
+      yaml_event_delete(&ev);
+      if (read_scalar(parser, v, sizeof(v))) fp->move_mean_s = strtod(v, NULL);
+    } else if (strcmp(key, "pause_doppler_hz") == 0) {
+      yaml_event_delete(&ev);
+      if (read_scalar(parser, v, sizeof(v))) fp->pause_doppler_hz = strtod(v, NULL);
+    } else {
+      yaml_event_delete(&ev); skip_value(parser);
+    }
+  }
+  if (fp->is_cdl) {
+    if (!fp->cdl_profile) {
+      LOG_E(MAC, "[MACEMU CHAN] Fading profile '%s': type=cdl requires cdl_profile (A..E)\n", fp->name);
+      return -1;
+    }
+    if (fp->delay_spread_ns <= 0) {
+      LOG_E(MAC, "[MACEMU CHAN] Fading profile '%s': type=cdl requires delay_spread_ns > 0\n", fp->name);
+      return -1;
+    }
+  }
+  macemu_chan.num_fading_profiles++;
+  if (fp->is_cdl)
+    LOG_I(MAC, "[MACEMU CHAN] Fading profile '%s': CDL-%c delay_spread=%.0f ns doppler=%.1f Hz\n",
+          fp->name, fp->cdl_profile, fp->delay_spread_ns, fp->doppler_hz);
+  else
+    LOG_I(MAC, "[MACEMU CHAN] Fading profile '%s': tap=%s doppler=%.1f Hz\n",
+          fp->name, fp->tap_profile ? fp->tap_profile->name : "none", fp->doppler_hz);
+  return 0;
+}
+
+static int parse_fading_profiles(yaml_parser_t *parser)
+{
+  yaml_event_t ev;
+  if (!next_event(parser, &ev)) return -1;
+  if (ev.type != YAML_MAPPING_START_EVENT) { yaml_event_delete(&ev); return -1; }
+  yaml_event_delete(&ev);
+
+  while (next_event(parser, &ev)) {
+    if (ev.type == YAML_MAPPING_END_EVENT) { yaml_event_delete(&ev); break; }
+    if (ev.type != YAML_SCALAR_EVENT) { yaml_event_delete(&ev); continue; }
+    char name[MACEMU_MAX_NAME];
+    strncpy(name, (const char *)ev.data.scalar.value, MACEMU_MAX_NAME - 1);
+    name[MACEMU_MAX_NAME - 1] = '\0';
+    yaml_event_delete(&ev);
+
+    if (!next_event(parser, &ev)) return -1;
+    if (ev.type != YAML_MAPPING_START_EVENT) { yaml_event_delete(&ev); continue; }
+    yaml_event_delete(&ev);
+    if (parse_one_fading_profile(parser, name) < 0) return -1;
+  }
+  return 0;
+}
 
 /* ---- Radio profiles (hardware mismatch) ---- */
 
@@ -296,6 +407,13 @@ static const macemu_pathloss_model_t *find_pl_model(const char *name)
   return NULL;
 }
 
+static const macemu_fading_profile_t *find_fading_profile(const char *name)
+{
+  if (!name || !name[0]) return NULL;
+  for (int i = 0; i < macemu_chan.num_fading_profiles; i++)
+    if (strcmp(macemu_chan.fading_profiles[i].name, name) == 0) return &macemu_chan.fading_profiles[i];
+  return NULL;
+}
 
 /* Compute path loss from model and distance.
  * 3GPP TR 38.901 Table 7.4.1-1 (simplified, valid ranges noted). */
@@ -427,7 +545,7 @@ static int parse_one_ue_entry(yaml_parser_t *parser)
       yaml_event_delete(&ev);
       read_scalar(parser, pl_name, sizeof(pl_name));
     } else if (strcmp(key, "fading_profile") == 0) {
-      LOG_W(MAC, "[MACEMU CHAN] fading_profile: fading models are not built in this version, ignoring\n");
+      yaml_event_delete(&ev);
       read_scalar(parser, fading_name, sizeof(fading_name));
     } else if (strcmp(key, "radio_profile") == 0) {
       yaml_event_delete(&ev);
@@ -454,7 +572,9 @@ static int parse_one_ue_entry(yaml_parser_t *parser)
   const macemu_pathloss_model_t *plm = find_pl_model(pl_name);
   if (pl_name[0] && !plm)
     LOG_W(MAC, "[MACEMU CHAN] Unknown pathloss_model '%s'\n", pl_name);
-  const macemu_fading_profile_t *fp = NULL;
+  const macemu_fading_profile_t *fp = find_fading_profile(fading_name);
+  if (fading_name[0] && !fp)
+    LOG_W(MAC, "[MACEMU CHAN] Unknown fading_profile '%s'\n", fading_name);
   const macemu_radio_profile_t *radio = find_radio_profile(radio_name);
   if (radio_name[0] && !radio)
     LOG_W(MAC, "[MACEMU CHAN] Unknown radio_profile '%s'\n", radio_name);
@@ -549,8 +669,8 @@ int macemu_channel_parse_yaml(const char *yaml_path)
       yaml_event_delete(&ev);
       if (parse_pathloss_models(&parser) < 0) goto err;
     } else if (strcmp(key, "fading_profiles") == 0) {
-      LOG_W(MAC, "[MACEMU CHAN] fading_profiles: fading models are not built in this version, ignoring section\n");
-      skip_value(&parser);
+      yaml_event_delete(&ev);
+      if (parse_fading_profiles(&parser) < 0) goto err;
     } else if (strcmp(key, "radio_profiles") == 0) {
       yaml_event_delete(&ev);
       if (parse_radio_profiles(&parser) < 0) goto err;

@@ -24,6 +24,7 @@
 #include "macemu_common.h"
 #include "common/platform_types.h"
 #include "jakes_fader.h"
+#include "cdl_channel.h"
 #include "nfapi/open-nFAPI/nfapi/public_inc/nfapi_nr_interface_scf.h"
 
 /* ---- Constants ---- */
@@ -40,7 +41,8 @@
 #define MACEMU_MAX_PL_MODELS 16
 #define MACEMU_MAX_FADING_PROFILES 16
 #define MACEMU_MAX_RADIO_PROFILES 8
-#define MACEMU_MAX_PRB 106          /* max PRB count for BLER param indexing */
+#define MACEMU_MAX_PRB 106          /* max supported carrier/allocation size; BLER curves stop here */
+#define MACEMU_UE_ANTENNA_PORTS 2   /* current homogeneous UE geometry: 2RX/2TX, rank 1 or 2 */
 #define MACEMU_DEFAULT_N_RB 106     /* default system BW in RBs */
 #define MACEMU_DEFAULT_SCS_HZ 30000.0 /* default subcarrier spacing */
 #define MACEMU_MAX_HARQ_PROCESSES 16
@@ -158,6 +160,13 @@ typedef struct {
   double doppler_hz;
   uint32_t channel_seed;  /* Jakes seed for reproducible realizations (0 = use macemu default) */
 
+  /* CDL (38.901 §7.7.1). When is_cdl=1, the channel uses a clustered model
+   * with angular geometry (CDL-A..E), consumed by the CDL generator.
+   * tap_profile is ignored in CDL mode; delays come from the CDL table scaled
+   * by delay_spread_ns. */
+  int is_cdl;             /* 0 = jakes (legacy), 1 = CDL */
+  char cdl_profile;       /* 'A'..'E' when is_cdl=1 */
+  double delay_spread_ns; /* CDL delay-spread scaling (ns) when is_cdl=1 */
 
   /* Intermittent (move/pause) mobility: doppler_hz applies while MOVING and
    * the channel is FROZEN while paused.  Pause durations ~ truncated
@@ -253,6 +262,9 @@ typedef struct {
   /* Per-UE PRNG for thread-safe BLER coin flip */
   uint32_t prng_state;
 
+  /* CDL spatial channel state (set when fading->is_cdl=1, else NULL).
+   * Allocated by macemu_channel_init_cdl_states after gNB MIMO config is read. */
+  macemu_cdl_state_t *cdl_state;
 
   /* Per-UE RX RF chain phase mismatch (TX is the reference = 1). Drawn
    * at init from uniform((1-α)·[-π, π]). See macemu_channel_state_t's
@@ -292,7 +304,7 @@ typedef struct {
 
   /* System parameters (set from YAML or gNB config) */
   double scs_hz;    /* subcarrier spacing in Hz */
-  int n_rb_dl;      /* carrier DL bandwidth in RBs */
+  int n_rb_dl;      /* shared DL/UL carrier bandwidth in RBs (symmetric carrier required) */
   /* Optional sinusoidal large-scale path-loss variation used to exercise
    * mobility across the UE power-cap boundary. Zero swing disables it. */
   double pathloss_swing_db;
@@ -500,19 +512,17 @@ void macemu_channel_set_pmi_codebook(const nfapi_nr_pm_list_t *list,
 
 /* Wideband CSI for ue_id at time_s.
  *
- * Walks a stride-sampled set of PRBs across the BWP, accumulates
- * H_k H_k^H, eigendecomposes the resulting 2x2 Hermitian matrix
- * (closed-form), and applies a capacity-based rank rule:
- *   pick rank-2 if log2(1+λ1·SNR/2) + log2(1+λ2·SNR/2) > log2(1+λ1·SNR)
+ * Walks every PRB across the BWP, averages H_k H_k^H over its 12
+ * subcarriers, and applies a per-PRB capacity vote for wideband rank.
+ * Carrier bandwidths above MACEMU_MAX_PRB are rejected at gNB init because
+ * the fitted BLER waterfall set and the channel-model buffers stop at 106.
  *
  * Fidelity note: this is MORE capable than the OAI UE L1 today, which
  * rejects 4-port RI/PMI computation for 2-RX UEs (csi_rx.c:433 / :659).
  * macemu deliberately bypasses that L1 gap to enable rank-2 scheduler
  * studies in 4-TX×2-RX. See doc/MAC/macemu.md "CSI fidelity" section.
  *
- * Cost: ~O(n_prb_stride × n_clusters × n_tx × n_rx) complex muls. At
- * stride=8 on 106 PRBs with 24 clusters and 4×2 antennas this is
- * ~13 PRBs × ~192 ops ≈ 2.5k complex muls per call. */
+ * Cost: O(n_rb × 12 × n_clusters × n_tx × n_rx) complex muls. */
 void macemu_channel_compute_wb_csi(uint8_t ue_id, double time_s,
                                     macemu_csi_t *csi_out);
 

@@ -55,7 +55,7 @@ unsigned short config_frames[4] = {2,9,11,13};
 #include "openair2/MAC_EMULATOR/macemu_common.h"
 
 /* MAC emulator functions (macemu_ue.c) */
-extern void macemu_ue_init(uint8_t ue_id);
+extern void macemu_ue_init(uint8_t ue_id, int nb_antennas_rx, int nb_antennas_tx);
 extern void macemu_ue_stop(void);
 /* Callbacks, globals and object handlers */
 
@@ -306,7 +306,9 @@ int main(int argc, char **argv)
     time_manager_tick_function_t tick_functions[] = { nr_pdcp_ms_tick, nr_rlc_ms_tick };
     time_manager_start(tick_functions, 2, TIME_SOURCE_REALTIME);
 
-    macemu_ue_init((uint8_t)get_softmodem_params()->node_number);
+    macemu_ue_init((uint8_t)get_softmodem_params()->node_number,
+                   get_nrUE_params()->nb_antennas_rx,
+                   get_nrUE_params()->nb_antennas_tx);
   } else {
     // start time manager with some reasonable default for the running mode
     // (may be overwritten in configuration file or command line)
@@ -508,4 +510,3 @@ int main(int argc, char **argv)
   printf("Bye.\n");
   return 0;
 }
-

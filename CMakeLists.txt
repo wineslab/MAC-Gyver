@@ -1819,6 +1819,8 @@ add_executable(nr-softmodem
   ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_channel.c
   ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_channel_yaml.c
   ${OPENAIR2_DIR}/MAC_EMULATOR/jakes_fader.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/cdl_tables.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/cdl_channel.c
   ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_bler_worker.c
   )
 
@@ -1895,6 +1897,8 @@ add_executable(nr-uesoftmodem
   ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_channel.c
   ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_channel_yaml.c
   ${OPENAIR2_DIR}/MAC_EMULATOR/jakes_fader.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/cdl_tables.c
+  ${OPENAIR2_DIR}/MAC_EMULATOR/cdl_channel.c
   ${OPENAIR2_DIR}/MAC_EMULATOR/macemu_bler_worker.c
   ${NFAPI_USER_DIR}/nfapi.c
   ${PHY_INTERFACE_DIR}/queue_t.c

@@ -2143,20 +2143,36 @@ void macemu_gnb_init(void)
         mac->dl_bler.min_mcs, mac->dl_bler.max_mcs,
         mac->ul_bler.min_mcs, mac->ul_bler.max_mcs);
 
-  /* Initialize channel impairment model (optional config file) */
+  /* Set the carrier bandwidth before channel initialization: the legacy
+   * frequency-selective model builds per-subcarrier phase tables there. */
+  const NR_ServingCellConfigCommon_t *scc = mac->common_channels[0].ServingCellConfigCommon;
+  const int n_rb_dl = scc->downlinkConfigCommon->frequencyInfoDL
+                          ->scs_SpecificCarrierList.list.array[0]->carrierBandwidth;
+  const int n_rb_ul = scc->uplinkConfigCommon->frequencyInfoUL
+                          ->scs_SpecificCarrierList.list.array[0]->carrierBandwidth;
+  AssertFatal(n_rb_dl > 0 && n_rb_dl <= MACEMU_MAX_PRB
+                  && n_rb_ul > 0 && n_rb_ul <= MACEMU_MAX_PRB,
+              "[MACEMU] carrier bandwidth is unsupported (DL=%d PRBs, UL=%d PRBs); "
+              "macemu currently supports 1..%d PRBs because its fitted BLER "
+              "waterfall curves stop there.\n",
+              n_rb_dl, n_rb_ul, MACEMU_MAX_PRB);
+  AssertFatal(n_rb_dl == n_rb_ul,
+              "[MACEMU] asymmetric carrier bandwidth is unsupported (DL=%d PRBs, UL=%d PRBs); "
+              "the channel frequency grid is currently shared between DL and UL.\n",
+              n_rb_dl, n_rb_ul);
+  macemu_chan.n_rb_dl = n_rb_dl;
+  LOG_I(MAC, "[MACEMU] carrier bandwidth: DL=%d PRBs, UL=%d PRBs (from ServingCellConfigCommon)\n",
+        n_rb_dl, n_rb_ul);
+
+  /* Initialize channel impairment model (optional config file). */
   macemu_channel_init(getenv("MACEMU_CHANNEL_CONFIG"));
 
-  /* Set system parameters from gNB config — authoritative source for N_RB_DL and SCS */
-  const NR_ServingCellConfigCommon_t *scc = mac->common_channels[0].ServingCellConfigCommon;
-  macemu_chan.n_rb_dl = scc->downlinkConfigCommon->frequencyInfoDL
-                            ->scs_SpecificCarrierList.list.array[0]->carrierBandwidth;
-  LOG_I(MAC, "[MACEMU] N_RB_DL=%d (from ServingCellConfigCommon)\n", macemu_chan.n_rb_dl);
   if (scc->downlinkConfigCommon->frequencyInfoDL->absoluteFrequencySSB)
     gnb_ssb_arfcn = (uint32_t)*scc->downlinkConfigCommon->frequencyInfoDL->absoluteFrequencySSB;
   LOG_I(MAC, "[MACEMU] SSB ARFCN=%u (broadcast to UEs; used in key derivation)\n", gnb_ssb_arfcn);
 
   /* MIMO config from gNB radio_config (authoritative). Per-UE overrides
-   * come from UE->sc_info at attach. Asserts live in task 3. */
+   * come from UE->sc_info at attach. */
   const nr_pdsch_AntennaPorts_t *pp = &mac->radio_config.pdsch_AntennaPorts;
   macemu_chan.nb_antennas_tx = pp->N1 * pp->N2 * pp->XP;
   macemu_chan.nb_antennas_rx = mac->radio_config.pusch_AntennaPorts;
@@ -2165,14 +2181,14 @@ void macemu_gnb_init(void)
         macemu_chan.nb_antennas_tx, macemu_chan.nb_antennas_rx,
         macemu_chan.max_dl_mimo_layers);
 
-  /* MIMO config gates — phase-1 scope: rank-2 cap, Type-I codebook supports {1,2,4} ports. */
+  /* Supported MIMO scope: rank-2 cap and Type-I codebooks with 1, 2, or 4 ports. */
   AssertFatal(macemu_chan.max_dl_mimo_layers <= 2,
-              "[MACEMU] DL maxMIMO_layers=%d exceeds phase-1 cap of 2. "
+              "[MACEMU] DL maxMIMO_layers=%d exceeds the supported cap of 2. "
               "Set maxMIMO_layers <= 2 in gNB config (rank-4 is a future workstream).\n",
               macemu_chan.max_dl_mimo_layers);
   AssertFatal(macemu_chan.nb_antennas_tx == 1 || macemu_chan.nb_antennas_tx == 2
               || macemu_chan.nb_antennas_tx == 4,
-              "[MACEMU] nb_antennas_tx=%d not supported by phase-1 codebook (must be 1, 2, or 4). "
+              "[MACEMU] nb_antennas_tx=%d is unsupported (must be 1, 2, or 4). "
               "Check pdsch_AntennaPorts.{N1,N2,XP} in gNB config.\n",
               macemu_chan.nb_antennas_tx);
 
@@ -2180,12 +2196,12 @@ void macemu_gnb_init(void)
    * init since per-UE entries live in macemu_chan.ue_channels[].
    * With reciprocity_alpha=1.0 (default), this is a no-op (D_rx = I). */
   macemu_channel_init_rf_mismatch(macemu_chan.nb_antennas_rx,
-                                   /* n_ue_rx */ 2);
+                                   MACEMU_UE_ANTENNA_PORTS);
 
   /* Per-UE CDL state: needs MIMO config from above (and YAML already parsed
    * by macemu_channel_init earlier). No-op for UEs whose fading_profile is TDL. */
   macemu_channel_init_cdl_states(macemu_chan.nb_antennas_tx,
-                                  macemu_chan.nb_antennas_rx);
+                                  MACEMU_UE_ANTENNA_PORTS);
 
   /* Hand the already-built 4-port codebook over to macemu_channel so
    * compute_wb_csi can run the PMI search. We reuse OAI's init_DL_MIMO_codebook
